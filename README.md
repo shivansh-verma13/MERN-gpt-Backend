@@ -6,7 +6,7 @@ For example: you paste a résumé that describes a React dashboard and an Expres
 
 **Live app:** [Interview Lab](https://shivansh-interview-lab.netlify.app/). Create an account with an email and a password of at least 10 characters. The API runs on a free Render service that sleeps when idle, so the first visit can take about a minute.
 
-**No-AI practice:** visitors in the EEA, the UK or Switzerland, or whose country is unknown, get fixed questions and simple feedback, because Google's free Gemini plan doesn't cover apps offered there. The app sends nothing they write or record to an AI.
+**No-AI practice:** visitors in the EEA, the UK or Switzerland (and some linked territories), and in production visitors whose country is unknown, get fixed questions and simple feedback, because Google's free Gemini plan doesn't cover apps offered there. The app sends nothing they write or record to an AI.
 
 This repository is the API (Express and MongoDB). Its partner is the [web app repository](https://github.com/shivansh-verma13/MERN-gpt/tree/master). Both use `master`. The original project, a GPT-3.5 chat app, is kept at the tag `gpt-3.5-original`.
 
@@ -28,7 +28,7 @@ Screenshots are in the [web app repository](https://github.com/shivansh-verma13/
 - **Video:** audio practice plus a camera preview. You can also record a video of an answer (up to 2 minutes or about 20 MB) and download it. Video stays on your device and is never uploaded.
 - **Full-screen simulation:** video practice that needs full screen, camera and microphone. Leaving full screen, hiding the page or losing a device pauses the round, and these events are listed in your review. They come from the browser and are not proof of cheating. There is no eye tracking, face analysis or screen capture.
 
-The browser asks for camera and microphone access when an audio, video or simulation room opens, and they are released when you leave it. Optional live captions use the browser's own speech recognition, which may send audio to the browser's speech service, including in no-AI practice. These formats need HTTPS or `localhost` and a browser that supports recording; some mobile browsers have no full screen. Raw audio is held only while it is processed and is not stored in the database. The answers you submit and the simulation events are saved.
+Opening an audio room asks for the microphone only; video and simulation rooms also ask for the camera. Both are released when you leave. Optional live captions use the browser's own speech recognition, which may send audio to the browser's speech service, including in no-AI practice. These formats need HTTPS or `localhost` and a browser that supports recording; some mobile browsers have no full screen. Raw audio is held only while it is processed and is not stored in the database. The answers you submit and the simulation events are saved.
 
 ## Live AI and no-AI practice
 
@@ -120,6 +120,6 @@ Both the live web app and the API are deployed from `master`. The Netlify site i
 - **Web:** `src/App.tsx` (navigation and sign-in state), `src/components/` (`Auth`, `PracticeSetup`, `PracticeSession`, `MediaRoom`, `PracticeReview`), `src/api.ts`, `src/useLiveCaptions.ts`, `src/styles.css`.
 - **API:** `src/app.ts` (sign-in and middleware), `src/interview-routes.ts` (practice flow), `src/interview.ts` (rules and demo rubric), `src/interview-provider.ts` (AI adapters), `src/visitor.ts` and `src/limits.ts`, `src/store.ts`, `netlify/functions/api.mjs` (proxy), `tests/`.
 
-[Case study](docs/CASE_STUDY.md) · [Upgrade log](UPGRADE_LOG.md) · [Original project prioritization](docs/PROJECT_PRIORITY.md)
+[Case study](docs/CASE_STUDY.md)
 
 An earlier research-workspace version is kept on the `upgrade/briefcase-v2` branch and documented in `docs/archive-briefcase/`. Older source is under `legacy/` and is not built.

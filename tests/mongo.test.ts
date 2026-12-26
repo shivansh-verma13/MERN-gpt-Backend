@@ -150,8 +150,30 @@ test("production with live AI and no proxy secret says so once at start", async 
       '{"event":"live_ai_blocked","reason":"no_proxy_secret"}',
     ]);
     log.mock.resetCalls();
-    process.env.PROXY_SECRET = "test-secret";
+    process.env.PROXY_SECRET = "   ";
     await (await initializeRuntime()).store.close();
+    assert.equal(blocked().length, 1);
+    log.mock.resetCalls();
+    // fetch trims header values, so the server has to trim its copy too.
+    process.env.PROXY_SECRET = "  test-secret \n";
+    const { app, store } = await initializeRuntime();
+    const listener = app.listen(0, "127.0.0.1");
+    try {
+      await new Promise<void>((r) => listener.once("listening", r));
+      const { port } = listener.address() as { port: number };
+      const response = await fetch(`http://127.0.0.1:${port}/api/config`, {
+        headers: {
+          "x-lab-proxy-secret": "test-secret",
+          "x-lab-country": "IN",
+        },
+      });
+      const config = (await response.json()) as { regionBlocked: boolean };
+      assert.equal(config.regionBlocked, false);
+    } finally {
+      listener.closeAllConnections();
+      await new Promise<void>((r) => listener.close(() => r()));
+      await store.close();
+    }
     assert.deepEqual(blocked(), []);
   } finally {
     for (const [key, value] of previous)

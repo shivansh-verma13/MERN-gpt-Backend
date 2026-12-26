@@ -234,6 +234,103 @@ test("parallel guesses for an unknown email cannot pass the limit", async () => 
   }
 });
 
+// Makes one store call fail the way a database outage does.
+function outage(store: JsonStore, method: "find" | "insert") {
+  const real = store[method];
+  store[method] = async () => {
+    throw new Error("store down");
+  };
+  return () => {
+    store[method] = real;
+  };
+}
+
+for (const method of ["find", "insert"] as const)
+  test(`a failing store ${method} is not a failed sign-in`, async (t) => {
+    t.mock.method(console, "error", () => {});
+    const app = await fixture();
+    try {
+      await app.register("outage@example.com");
+      const restore = outage(app.store, method);
+      for (let i = 0; i < 8; i++) {
+        const result = await app.login(
+          "outage@example.com",
+          password,
+          "203.0.113." + i,
+        );
+        assert.equal(result.status, 500);
+      }
+      restore();
+      const good = await app.login(
+        "outage@example.com",
+        password,
+        "203.0.113.8",
+      );
+      assert.equal(good.status, 200);
+    } finally {
+      await app.close();
+    }
+  });
+
+test("a server failure keeps the failed tries already counted", async (t) => {
+  t.mock.method(console, "error", () => {});
+  const app = await fixture();
+  try {
+    let ip = 0;
+    const attempt = async () =>
+      (await app.login("kept@example.com", wrong, "203.0.113." + ip++)).status;
+    for (let i = 0; i < 7; i++) assert.equal(await attempt(), 401);
+    const restore = outage(app.store, "find");
+    for (let i = 0; i < 3; i++) assert.equal(await attempt(), 500);
+    restore();
+    assert.equal(await attempt(), 401);
+    assert.equal(await attempt(), 429);
+  } finally {
+    await app.close();
+  }
+});
+
+test("giving a try back only touches the window that counted it", (t) => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  const limiter = createLimiter(2, 1000);
+
+  // Giving back the only try leaves nothing behind, never a negative count.
+  limiter.hit("a");
+  const only = limiter.giveBack("a");
+  only();
+  only();
+  assert.equal(limiter.hit("a"), true);
+  assert.equal(limiter.hit("a"), true);
+  assert.equal(limiter.hit("a"), false);
+
+  // The window keeps its end.
+  limiter.hit("b");
+  t.mock.timers.tick(900);
+  limiter.hit("b");
+  limiter.giveBack("b")();
+  t.mock.timers.tick(101);
+  limiter.hit("b");
+  assert.equal(limiter.blocked("b"), false);
+
+  // A later window holds other tries, so it is left alone.
+  limiter.hit("c");
+  const late = limiter.giveBack("c");
+  t.mock.timers.tick(1001);
+  limiter.hit("c");
+  limiter.hit("c");
+  late();
+  assert.equal(limiter.blocked("c"), true);
+
+  // So is a window started after a successful sign-in cleared the key.
+  limiter.hit("d");
+  const cleared = limiter.giveBack("d");
+  limiter.clear("d");
+  limiter.hit("d");
+  limiter.hit("d");
+  cleared();
+  assert.equal(limiter.blocked("d"), true);
+});
+
 test("visitor details are only taken from the trusted proxy", () => {
   const request = (headers: Record<string, string>) =>
     ({ headers, ip: "::ffff:127.0.0.1" }) as unknown as Request;

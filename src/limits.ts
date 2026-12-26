@@ -18,6 +18,16 @@ export function createLimiter(max: number, windowMs: number) {
       }
       return ++bucket.count <= max;
     },
+    // Returns a way to take back the try just counted for this key. It does
+    // nothing once that window has ended or been cleared.
+    giveBack(key: string) {
+      let bucket = current(key);
+      return () => {
+        if (bucket && buckets.get(key) === bucket && --bucket.count === 0)
+          buckets.delete(key);
+        bucket = undefined;
+      };
+    },
     // True when no tries are left.
     blocked(key: string) {
       return (current(key)?.count ?? 0) >= max;

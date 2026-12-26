@@ -207,14 +207,21 @@ export function createApp(store: Store, config: Config) {
         );
       }
       failedLogins.hit(email);
-      const user = (await store.find("users", { email }, 1))[0];
-      const hash =
-        user?.passwordHash ?? (await hashPassword("not-a-real-password"));
-      const ok = await checkPassword(password, hash);
-      if (!user || !ok || user.demo)
-        throw new HttpError(401, "Email or password is incorrect.");
-      failedLogins.clear(email);
-      res.json(await sessionFor(res, user));
+      const giveBack = failedLogins.giveBack(email);
+      try {
+        const user = (await store.find("users", { email }, 1))[0];
+        const hash =
+          user?.passwordHash ?? (await hashPassword("not-a-real-password"));
+        const ok = await checkPassword(password, hash);
+        if (!user || !ok || user.demo)
+          throw new HttpError(401, "Email or password is incorrect.");
+        failedLogins.clear(email);
+        res.json(await sessionFor(res, user));
+      } catch (error) {
+        // An outage on our side is not a failed sign-in.
+        if (!(error instanceof HttpError)) giveBack();
+        throw error;
+      }
     }),
   );
   app.post(

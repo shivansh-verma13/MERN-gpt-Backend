@@ -39,8 +39,10 @@ export async function initializeRuntime(serverless = false) {
     throw new Error("GEMINI_API_KEY required");
   if (provider === "openai" && !process.env.OPENAI_API_KEY)
     throw new Error("OPENAI_API_KEY required");
+  // fetch trims header values, so a padded secret would never match.
+  const proxySecret = process.env.PROXY_SECRET?.trim() || undefined;
   // Without the secret no visitor's country is known, so nobody gets live AI.
-  if (production && live && !process.env.PROXY_SECRET)
+  if (production && live && !proxySecret)
     console.log(
       JSON.stringify({ event: "live_ai_blocked", reason: "no_proxy_secret" }),
     );
@@ -67,7 +69,7 @@ export async function initializeRuntime(serverless = false) {
       Math.max(1, Number(process.env.AI_DAILY_LIMIT) || 10),
     ),
     timeout,
-    proxySecret: process.env.PROXY_SECRET,
+    proxySecret,
     provider:
       provider === "gemini"
         ? "Gemini"

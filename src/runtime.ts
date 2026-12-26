@@ -62,6 +62,7 @@ export async function initializeRuntime(serverless = false) {
       Math.max(1, Number(process.env.AI_DAILY_LIMIT) || 10),
     ),
     timeout,
+    proxySecret: process.env.PROXY_SECRET,
     provider:
       provider === "gemini"
         ? "Gemini"

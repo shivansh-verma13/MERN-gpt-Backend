@@ -9,6 +9,8 @@ import { z } from "zod";
 import type { Store, User, Session } from "./types.js";
 import { hashPassword, checkPassword, secret, digest } from "./auth.js";
 import { registerInterviews } from "./interview-routes.js";
+import { createLimiter } from "./limits.js";
+import { visitorOf } from "./visitor.js";
 import type { InterviewGenerate, Transcribe } from "./interview.js";
 export type Config = {
   origin: string;
@@ -22,6 +24,7 @@ export type Config = {
   provider?: string;
   transcribe?: Transcribe;
   webRoot?: string;
+  proxySecret?: string;
 };
 export class HttpError extends Error {
   constructor(
@@ -46,7 +49,9 @@ const publicUser = (u: User) => ({
 });
 export function createApp(store: Store, config: Config) {
   const app = express();
-  const buckets = new Map<string, { count: number; until: number }>();
+  const signIns = createLimiter(10, 60000);
+  const requests = createLimiter(100, 60000);
+  const failedLogins = createLimiter(8, 15 * 60000);
   app.disable("x-powered-by");
   app.use(helmet());
   app.use(cors({ origin: config.origin, credentials: true }));
@@ -71,17 +76,14 @@ export function createApp(store: Store, config: Config) {
     next();
   });
   app.use("/api", (req, res, next) => {
-    const now = Date.now();
-    if (buckets.size > 2000)
-      for (const [key, v] of buckets) if (v.until < now) buckets.delete(key);
-    const isAuth = req.path.startsWith("/auth/");
-    const key = (isAuth ? "auth:" : "api:") + (req.ip ?? "unknown");
-    let b = buckets.get(key);
-    if (!b || b.until < now) {
-      b = { count: 0, until: now + 60000 };
-      buckets.set(key, b);
-    }
-    if (++b.count > (isAuth ? 10 : 100)) {
+    // Express also routes "/AUTH/Login/" to the login handler.
+    const path = req.path.toLowerCase().replace(/\/+$/, "");
+    const limiter = ["/auth/register", "/auth/login", "/auth/demo"].includes(
+      path,
+    )
+      ? signIns
+      : requests;
+    if (!limiter.hit(visitorOf(req, config.proxySecret).ip)) {
       res.setHeader("Retry-After", "60");
       return res
         .status(429)
@@ -193,12 +195,23 @@ export function createApp(store: Store, config: Config) {
     "/api/auth/login",
     wrap(async (req, res) => {
       const { email, password } = credentials.parse(req.body);
+      // Counted before the password check so parallel guesses cannot slip past.
+      // Unknown emails count too, so the reply does not reveal accounts.
+      if (failedLogins.blocked(email)) {
+        res.setHeader("Retry-After", "900");
+        throw new HttpError(
+          429,
+          "Too many failed sign-in tries for this email. Try again in 15 minutes.",
+        );
+      }
+      failedLogins.hit(email);
       const user = (await store.find("users", { email }, 1))[0];
       const hash =
         user?.passwordHash ?? (await hashPassword("not-a-real-password"));
       const ok = await checkPassword(password, hash);
       if (!user || !ok || user.demo)
         throw new HttpError(401, "Email or password is incorrect.");
+      failedLogins.clear(email);
       res.json(await sessionFor(res, user));
     }),
   );

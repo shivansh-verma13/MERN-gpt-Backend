@@ -31,6 +31,8 @@ services:
         value: "30"
       - key: AI_TIMEOUT_MS
         value: "20000"
+      - key: PROXY_SECRET
+        sync: false
       - key: GEMINI_API_KEY
         sync: false
       - key: MONGODB_URL

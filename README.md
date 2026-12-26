@@ -113,7 +113,7 @@ The evaluations are fixed checks of the validation and rubric rules, not a measu
 
 ## Deployment
 
-Both the live web app and the API are deployed from `master`. The Netlify site is built from the API repository, which pins the web app commit in `WEB_REF` (`netlify.toml`). **Deploy the API on Render first, then the web app on Netlify**, with the same `PROXY_SECRET` set on both. Steps, settings, rollback and other ways to host are in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
+Both the live web app and the API are deployed from `master`. The Netlify site is built from the API repository, which pins the web app commit in `WEB_REF` (`netlify.toml`). **To release, push the web repository, push the API repository, switch Netlify to `master`, then switch Render to `master`**, with the same `PROXY_SECRET` set on both before switching. Steps, settings, rollback and other ways to host are in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
 ## Code map
 

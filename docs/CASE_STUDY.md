@@ -33,5 +33,5 @@ On October 5, 2026 the hosted app completed a full round with synthetic data and
 - Feedback is not a check of technical correctness, and not a hiring score. A real quote does not make the advice right, and the no-AI rubric only looks at answer length and wording.
 - Simulation events come from the browser. They don't prove cheating and can't detect help from another device.
 - Physical cameras and microphones, mobile browser support and the browser's live captions still need testing on real devices.
-- One API instance is assumed: request counts and locks live in memory.
-- No PDF import, password recovery, email verification or automatic data deletion.
+- One API instance is assumed: per-minute and sign-in counts and in-progress locks live in memory (daily limits are stored in MongoDB).
+- No PDF import, password recovery or email verification. There is no automatic clean-up of saved practice data (sign-in sessions do expire).

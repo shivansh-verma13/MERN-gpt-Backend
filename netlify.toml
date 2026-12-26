@@ -7,7 +7,7 @@
  NPM_FLAGS = "--include=dev"
  # Public configuration constants are not credentials. Keep credential scanning enabled.
  SECRETS_SCAN_OMIT_KEYS = "STORE,MONGODB_DB,DEMO_MODE,AI_PROVIDER,GEMINI_MODEL,NODE_ENV,APP_ORIGIN,AI_DAILY_LIMIT,AI_GLOBAL_DAILY_LIMIT"
- WEB_REF = "c7f25e9212b5e3e96bbafd457b2d49773c5ca969"
+ WEB_REF = "5e717bc72eeb7f8a1965b330e47af9b045fd7722"
 [functions]
  node_bundler = "esbuild"
  external_node_modules = ["mongodb", "@google/genai", "openai", "express", "serverless-http"]

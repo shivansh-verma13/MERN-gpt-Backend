@@ -26,7 +26,7 @@ execFileSync(
     "--depth",
     "1",
     "origin",
-    process.env.WEB_REF ?? "upgrade/interview-lab",
+    process.env.WEB_REF ?? "master",
   ],
   { cwd: staging, stdio: "inherit" },
 );

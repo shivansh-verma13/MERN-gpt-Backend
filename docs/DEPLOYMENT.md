@@ -1,33 +1,66 @@
 # Deployment and recovery
 
-Current status (October 5, 2026): the hosted release is verified. See the verified hosted release checkpoint below for current architecture and limitations. Earlier checkpoints describe the resolved connection failure.
+Current status (October 5, 2026): the hosted release is verified. See the verified hosted release checkpoint under Dated history for what was checked. Earlier checkpoints describe the resolved connection failure.
 
-## Proposed preview
+## How the live site is set up
 
-Deploy a new preview environment; do not overwrite the original MERN GPT or the owner's portfolio. Pin compatible `upgrade/interview-lab` commit SHAs in both repos. `npm run prepare:web` clones the frontend into `.interview-release-web`, installs/builds, and copies its dist into `web/`. Pin WEB_REF to a commit for reproducibility. The helper refuses to overwrite staging. Build the API with `npm ci && npm run build`, run `npm start` with WEB_DIST=./web, APP_ORIGIN=https://preview-host and NODE_ENV=production.
+| Part | Runs on | Built from |
+| --- | --- | --- |
+| Web app and `/api` proxy | Netlify, https://shivansh-interview-lab.netlify.app/ | API repository `master` (`netlify.toml`), which builds the web commit in `WEB_REF` |
+| API | Render, https://shivansh-interview-lab-api.onrender.com | API repository `master` (`render.yaml`) |
+| Database | MongoDB Atlas, `interview_lab_v1` | |
 
-For an explicitly synthetic preview: DEMO_MODE=true, AI_PROVIDER=demo. Persist JSON on an attached volume, run one instance, and do not invite real private résumé uploads. A free ephemeral host resets JSON; disclose that before sharing. For real accounts: STORE=mongo, DEMO_MODE=false, dedicated MONGODB_DB=interview_lab_v1, AI_PROVIDER=gemini, server GEMINI_API_KEY. Keep limits at 10 requests/user/day and 30 live requests/day initially. These are call caps, not a currency budget. No paid resources have been provisioned; confirm host/database/provider free-tier eligibility and spending limits before enabling billing.
+`netlify/functions/api.mjs` forwards `/api/*` and `/health` to Render, so the browser sees one origin. It adds the visitor's IP address and country, plus `PROXY_SECRET` so the API can trust them.
+
+Settings kept in the dashboards, never in Git:
+
+- **Render:** `PROXY_SECRET`, `GEMINI_API_KEY`, `MONGODB_URL`. The other values are listed in `render.yaml`. The production branch must be `master`.
+- **Netlify:** `API_ORIGIN` (the Render HTTPS address) and `PROXY_SECRET`. The production branch must be `master`.
+
+`PROXY_SECRET` must hold the same value on Netlify and Render. If it is missing or differs, the API can't tell where anyone is, so everyone gets no-AI practice and visitors share the proxy's request limits.
+
+## Releasing
+
+Deploy the API before the web app.
+
+1. Set the same long random `PROXY_SECRET` on Render and Netlify.
+2. Note the revisions that are live now, for rollback. Stop Netlify from publishing automatically until step 5.
+3. Push the web repository first. Set `WEB_REF` in the API repository's `netlify.toml` to that full web commit SHA, then push the API repository.
+4. Deploy the API on Render and wait for `/health` to answer.
+5. Publish the Netlify site. Until the new proxy is live, visitors get no-AI practice.
+
+Then check:
+
+1. `/health` on the live site.
+2. `/api/config` from a supported country shows `regionBlocked: false`.
+3. Sign in, run one practice round, then open the history and an older saved session. A live round spends some of the day's AI requests.
+4. Download a review, and confirm that another account can't open your session.
+
+## Other ways to host
+
+`npm run prepare:web` clones the web repository into a new `.interview-release-web-*` folder, builds the revision in `WEB_REF` (`master` if unset; use a full commit SHA to pin it) and copies the result to `web/`. Then run `npm ci && npm run build` and `npm start` with `WEB_DIST=./web`, `APP_ORIGIN=https://your-host` and `NODE_ENV=production`. The `Dockerfile` does the same and accepts `WEB_REF` as a build argument.
+
+These setups, and a Netlify site without `API_ORIGIN`, don't send the visitor's country. In production they therefore offer no-AI practice only, unless you put a proxy in front that sends the same headers as `netlify/functions/api.mjs`.
+
+For a synthetic preview, set `DEMO_MODE=true` and `AI_PROVIDER=demo`, keep `DEMO_FILE` on a persistent disk and run one instance. Don't invite real résumés.
 
 ## Database
 
-Startup and `npm run migrate` create versioned indexes idempotently. v1 legacy collections remain recoverable; v2 adds interview owner/createdAt, unique owner/createRequestId and ID indexes. Conditional updates include ownerId/version. No deletion or migration of old sources into interview content occurs. Prefer a fresh database; back up any existing target before explicitly authorizing a migration.
+Node.js 22.24 or newer is required, because the API uses MongoDB driver 8. The database server must be MongoDB 4.4 or newer.
 
-## Order and verification
-
-1. Provision a dedicated database and preview environment with secrets on the server.
-2. Build/pin frontend and API together. Set exact APP_ORIGIN and HTTPS cookies.
-3. Run migrations in the dedicated target, health/readiness checks, then synthetic account creation and sign-in.
-4. Start a session, answer 3 questions + optional follow-up, refresh/resume, download review, verify persistence after restart, check foreign-owner 404 and deletion.
-5. Run live synthetic evaluation before inviting real users. Confirm privacy/retention disclosure.
+Startup and `npm run migrate` create the indexes, and running them again is safe. v1 collections stay recoverable; v2 adds interview owner and creation-time indexes and a unique index that blocks duplicate sessions. Nothing is deleted. Prefer a fresh database, and back up an existing one before migrating it.
 
 ## Rollback
 
-Record deployed revisions and DB backup. Roll back both application revisions together. Leave additive interview indexes/collections intact unless a reviewed recovery procedure requires removal. Briefcase is recoverable at `upgrade/briefcase-v2`; it uses a separate session cookie and can use its original dedicated database. Preserve original MERN GPT history and legacy source. Never remove a production collection to rollback a code release.
+Point Render and Netlify back at the revisions that were live before the release. Roll back the API and web app together. Leave the added indexes and collections in place, and never remove a production collection to undo a code release. The original chat app is at the tag `gpt-3.5-original`; it is a different application, not a rollback target for Interview Lab data.
 
 ## Operational limits
 
-Single API replica; locks/IP limiter are in-memory. Daily quota reservation is atomic in Mongo but is deliberately not refunded on provider errors. Maximum 50 sessions per account. No automated retention policy, email verification, password recovery or admin deletion tooling. Monitor host logs (no contexts), provider usage, readiness and database backups. Provider cancellation cannot guarantee cancellation of an accepted remote request.
+Run one API instance: request counts, sign-in counts and in-progress locks live in memory. Each visitor gets 10 sign-up or sign-in tries and 100 other requests a minute, and each email 8 failed sign-ins in 15 minutes. The daily defaults are 10 practice requests per account and 30 live AI requests in total; they are request counts, not a money budget, and are not refunded when the provider fails. Each account keeps up to 50 sessions. There is no automatic data retention, email verification, password recovery or admin deletion tool. Watch host logs, provider usage, readiness and database backups. Cancelling a request can't guarantee that the provider stops working on it.
 
+## Dated history
+
+The entries below record what was true on their date, including branch names used then.
 
 ## Netlify release preparation — October 5, 2026
 

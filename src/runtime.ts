@@ -39,6 +39,11 @@ export async function initializeRuntime(serverless = false) {
     throw new Error("GEMINI_API_KEY required");
   if (provider === "openai" && !process.env.OPENAI_API_KEY)
     throw new Error("OPENAI_API_KEY required");
+  // Without the secret no visitor's country is known, so nobody gets live AI.
+  if (production && live && !process.env.PROXY_SECRET)
+    console.log(
+      JSON.stringify({ event: "live_ai_blocked", reason: "no_proxy_secret" }),
+    );
   const timeout = Math.min(
     30000,
     Math.max(1000, Number(process.env.AI_TIMEOUT_MS) || 25000),

@@ -120,3 +120,43 @@ test("MongoDB indexes, isolation, atomic quotas and restart persistence", async 
     await server.stop();
   }
 });
+
+test("production with live AI and no proxy secret says so once at start", async (t) => {
+  const server = await MongoMemoryServer.create({
+    binary: { version: "7.0.14" },
+  });
+  // Every value is set, so a local .env file cannot change the result.
+  const env = {
+    NODE_ENV: "production",
+    STORE: "mongo",
+    MONGODB_URL: server.getUri(),
+    MONGODB_DB: "interview_lab_start",
+    DEMO_MODE: "false",
+    AI_PROVIDER: "gemini",
+    GEMINI_API_KEY: "test-only-not-a-real-key",
+    PROXY_SECRET: "",
+  };
+  const previous = Object.keys(env).map((k) => [k, process.env[k]] as const);
+  Object.assign(process.env, env);
+  const log = t.mock.method(console, "log", () => {});
+  const blocked = () =>
+    log.mock.calls
+      .map((c) => String(c.arguments[0]))
+      .filter((line) => line.includes("live_ai_blocked"));
+  try {
+    const { initializeRuntime } = await import("../src/runtime.js");
+    await (await initializeRuntime()).store.close();
+    assert.deepEqual(blocked(), [
+      '{"event":"live_ai_blocked","reason":"no_proxy_secret"}',
+    ]);
+    log.mock.resetCalls();
+    process.env.PROXY_SECRET = "test-secret";
+    await (await initializeRuntime()).store.close();
+    assert.deepEqual(blocked(), []);
+  } finally {
+    for (const [key, value] of previous)
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    await server.stop();
+  }
+});

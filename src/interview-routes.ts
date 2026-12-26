@@ -5,6 +5,7 @@ import { z } from "zod";
 import type { Store } from "./types.js";
 import type { Config } from "./app.js";
 import { HttpError } from "./app.js";
+import { liveAllowed } from "./visitor.js";
 import {
   ProfileInput,
   PlanOutput,
@@ -22,6 +23,9 @@ import {
 } from "./interview.js";
 import type { Interview, ModelRequest } from "./interview.js";
 
+const regionMessage =
+  "Live AI practice isn't available in your region. Your answer wasn't sent.";
+
 export function registerInterviews(
   app: Express,
   store: Store,
@@ -32,6 +36,8 @@ export function registerInterviews(
   ) => RequestHandler,
 ) {
   const locks = new Set<string>();
+  const regionBlocked = (req: Request) =>
+    config.mode === "live" && !liveAllowed(req, config);
   const present = (v: Interview) => ({
     ...v,
     currentQuestion: activeQuestion(v),
@@ -188,7 +194,9 @@ export function registerInterviews(
             409,
             "Keep up to 50 sessions. Delete an old session first.",
           );
-        if (config.mode === "live" && !res.locals.user.demo && !input.consent)
+        const mode =
+          res.locals.user.demo || regionBlocked(req) ? "demo" : config.mode;
+        if (mode === "live" && !input.consent)
           throw new HttpError(
             422,
             "Please consent to the AI provider before starting.",
@@ -199,6 +207,7 @@ export function registerInterviews(
           res,
           { task: "plan", profile },
           PlanOutput,
+          mode,
         );
         let plan;
         try {
@@ -224,7 +233,7 @@ export function registerInterviews(
           status: "active",
           version: 0,
           createRequestId: input.requestId,
-          mode: res.locals.user.demo ? "demo" : config.mode,
+          mode,
           createdAt: now,
           updatedAt: now,
         };
@@ -328,6 +337,8 @@ export function registerInterviews(
         );
       if (v.status !== "active")
         throw new HttpError(409, "Session is complete.");
+      if (v.mode === "live" && regionBlocked(req))
+        throw new HttpError(451, regionMessage);
       if (!Buffer.isBuffer(req.body) || req.body.length < 100)
         throw new HttpError(422, "Send an audio clip in a supported format.");
       if (req.get("X-Audio-Consent") !== "true")
@@ -438,6 +449,8 @@ export function registerInterviews(
             409,
             "This session changed. Reload before submitting.",
           );
+        if (interview.mode === "live" && regionBlocked(req))
+          throw new HttpError(451, regionMessage);
         if (interview.mode === "live" && !input.consent)
           throw new HttpError(
             422,

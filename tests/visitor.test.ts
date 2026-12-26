@@ -1,9 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { Request } from "express";
+import { randomUUID } from "node:crypto";
 import { createApp } from "../src/app.js";
+import type { Config } from "../src/app.js";
 import { createLimiter } from "../src/limits.js";
-import { visitorOf } from "../src/visitor.js";
+import { liveAllowed, visitorOf } from "../src/visitor.js";
+import { demoPlan, demoReview } from "../src/interview.js";
 import { JsonStore } from "../src/store.js";
 
 const origin = "http://localhost:5174";
@@ -14,7 +17,7 @@ const from = (ip: string, secret = "test-secret") => ({
   "x-lab-client-ip": ip,
 });
 
-async function fixture() {
+async function fixture(overrides: Partial<Config> = {}) {
   const store = await new JsonStore().init();
   const app = createApp(store, {
     origin,
@@ -24,6 +27,7 @@ async function fixture() {
     dailyLimit: 20,
     timeout: 100,
     proxySecret: "test-secret",
+    ...overrides,
   });
   const server = app.listen(0, "127.0.0.1");
   await new Promise<void>((r) => server.once("listening", r));
@@ -40,9 +44,13 @@ async function fixture() {
         "Content-Type": "application/json",
         ...headers,
       },
-      body: body === undefined ? undefined : JSON.stringify(body),
+      body:
+        body === undefined || body instanceof Uint8Array
+          ? body
+          : JSON.stringify(body),
     });
-    const data = await response.json();
+    const json = response.headers.get("content-type")?.includes("json");
+    const data = json ? await response.json() : await response.text();
     return { response, data, status: response.status };
   }
   const login = (email: string, pass: string, ip: string) =>
@@ -54,9 +62,13 @@ async function fixture() {
       from("198.51.100.200"),
     );
     assert.equal(result.status, 201);
-    return result.response.headers.get("set-cookie")!.split(";")[0];
+    return {
+      Cookie: result.response.headers.get("set-cookie")!.split(";")[0],
+      "X-CSRF-Token": result.data.csrf as string,
+    };
   }
   return {
+    store,
     call,
     login,
     register,
@@ -144,8 +156,8 @@ test("other spellings of a sign-in path share the sign-in limit", async () => {
 test("checking who is signed in is not a sign-in try", async () => {
   const app = await fixture();
   try {
-    const cookie = await app.register("me@example.com");
-    const headers = { ...from("203.0.113.1"), Cookie: cookie };
+    const session = await app.register("me@example.com");
+    const headers = { ...from("203.0.113.1"), ...session };
     for (let i = 0; i < 30; i++)
       assert.equal(
         (await app.call("/api/auth/me", undefined, headers)).status,
@@ -260,4 +272,228 @@ test("a limit ends when its window does", (t) => {
   t.mock.timers.tick(1001);
   assert.equal(limiter.blocked("a"), false);
   assert.equal(limiter.hit("a"), true);
+});
+
+const visitor = (country?: string, secret = "test-secret") => ({
+  ...from("203.0.113.1", secret),
+  ...(country ? { "x-lab-country": country } : {}),
+});
+const blockedVisitors: [string, Record<string, string>][] = [
+  ["DE", visitor("DE")],
+  ["NO", visitor("NO")],
+  ["GB", visitor("GB")],
+  ["CH", visitor("CH")],
+  ["no country", visitor()],
+  ["wrong secret", visitor("IN", "wrong-secret")],
+];
+const profile = {
+  role: "Backend Engineer",
+  level: "early-career",
+  focus: "backend",
+  resume: "Synthetic candidate built an Express API with MongoDB and tests.",
+  job: "Build reliable Node APIs and explain database query trade-offs.",
+};
+const answer = "I tested ownership checks before shipping the endpoint.";
+const blockedMessage =
+  "Live AI practice isn't available in your region. Your answer wasn't sent.";
+
+async function liveFixture(overrides: Partial<Config> = {}) {
+  const ai = { calls: 0 };
+  const app = await fixture({
+    production: true,
+    mode: "live",
+    timeout: 1000,
+    interviewGenerate: async (input) => {
+      ai.calls++;
+      return {
+        output:
+          input.task === "plan"
+            ? demoPlan(input.profile)
+            : demoReview(input.answer!, false),
+        tokens: 1,
+      };
+    },
+    transcribe: async () => {
+      ai.calls++;
+      return { transcript: "A transcript.", tokens: 1 };
+    },
+    ...overrides,
+  });
+  const create = (
+    headers: Record<string, string>,
+    consent: boolean,
+    format = "text",
+  ) =>
+    app.call(
+      "/api/interviews",
+      { ...profile, format, requestId: randomUUID(), consent },
+      headers,
+    );
+  return { ...app, ai, create };
+}
+
+test("only listed countries and unknown ones are blocked in production", () => {
+  const config = { production: true, proxySecret: "test-secret" };
+  const allowed = (country?: string) =>
+    liveAllowed(
+      { headers: visitor(country), ip: "127.0.0.1" } as unknown as Request,
+      config,
+    );
+  const blocked = (
+    "AT BE BG HR CY CZ DK EE FI FR DE GR HU IE IT LV LT LU MT NL PL PT RO SK SI ES SE " +
+    "IS LI NO GB CH AX GF GP MQ RE YT MF GI GG JE IM"
+  ).split(" ");
+  assert.deepEqual(blocked.filter(allowed), []);
+  assert.equal(allowed(), false);
+  for (const country of ["IN", "US", "BR"])
+    assert.equal(allowed(country), true, country);
+});
+
+test("blocked visitors practise without the AI or its shared budget", async () => {
+  const app = await liveFixture({ globalDailyLimit: 1 });
+  try {
+    const session = await app.register("blocked@example.com");
+    for (const [name, headers] of blockedVisitors) {
+      const config = await app.call("/api/config", undefined, headers);
+      assert.equal(config.data.mode, "demo", name);
+      assert.equal(config.data.regionBlocked, true, name);
+      const created = await app.create({ ...headers, ...session }, false);
+      assert.equal(created.status, 201, name);
+      assert.equal(created.data.mode, "demo", name);
+    }
+    assert.equal(app.ai.calls, 0);
+    const live = await app.create({ ...visitor("IN"), ...session }, true);
+    assert.equal(live.status, 201);
+    assert.equal(app.ai.calls, 1);
+  } finally {
+    await app.close();
+  }
+});
+
+test("blocked sessions still count towards the personal daily limit", async () => {
+  const app = await liveFixture({ dailyLimit: 1 });
+  try {
+    const headers = {
+      ...visitor("DE"),
+      ...(await app.register("limit@example.com")),
+    };
+    assert.equal((await app.create(headers, false)).status, 201);
+    assert.equal((await app.create(headers, false)).status, 429);
+  } finally {
+    await app.close();
+  }
+});
+
+test("an allowed country gets live AI", async () => {
+  const app = await liveFixture();
+  try {
+    const config = await app.call("/api/config", undefined, visitor("IN"));
+    assert.equal(config.data.mode, "live");
+    assert.equal(config.data.regionBlocked, false);
+  } finally {
+    await app.close();
+  }
+});
+
+test("local development with no country keeps live AI", async () => {
+  const app = await liveFixture({ production: false });
+  try {
+    const config = await app.call("/api/config");
+    assert.equal(config.data.mode, "live");
+    assert.equal(config.data.regionBlocked, false);
+  } finally {
+    await app.close();
+  }
+});
+
+test("a demo server is never reported as region blocked", async () => {
+  const app = await liveFixture({ mode: "demo" });
+  try {
+    const config = await app.call("/api/config", undefined, visitor("DE"));
+    assert.equal(config.data.mode, "demo");
+    assert.equal(config.data.regionBlocked, false);
+  } finally {
+    await app.close();
+  }
+});
+
+test("a live session opened from a blocked country sends nothing to the AI", async () => {
+  const app = await liveFixture();
+  try {
+    const session = await app.register("travel@example.com");
+    const home = { ...visitor("IN"), ...session };
+    const away = { ...visitor("DE"), ...session };
+    const other = {
+      ...visitor("DE"),
+      ...(await app.register("stranger@example.com")),
+    };
+    const { data: v } = await app.create(home, true, "audio");
+    const path = "/api/interviews/" + v.id;
+    const answered = {
+      answer,
+      requestId: randomUUID(),
+      version: 0,
+      consent: true,
+    };
+    assert.equal(
+      (await app.call(path + "/answers", answered, home)).status,
+      200,
+    );
+    const saved = await app.store.get("interviews", v.id);
+    const usage = await app.store.find("usage", {}, 10);
+    const calls = app.ai.calls;
+
+    assert.equal((await app.call(path, undefined, away)).status, 200);
+    assert.equal(
+      (await app.call(path + "/export", undefined, away)).status,
+      200,
+    );
+    const next = { ...answered, requestId: randomUUID(), version: 1 };
+    const audio = (headers: Record<string, string>) =>
+      app.call(path + "/transcribe", new Uint8Array(200), {
+        ...headers,
+        "Content-Type": "audio/wav",
+        "X-Audio-Consent": "true",
+        "X-Interview-Version": "1",
+      });
+    for (const result of [
+      await app.call(path + "/answers", next, away),
+      await app.call(path + "/answers", { ...next, consent: false }, away),
+      await audio(away),
+    ]) {
+      assert.equal(result.status, 451);
+      assert.equal(result.data.error, blockedMessage);
+    }
+    assert.equal((await app.call(path + "/answers", next, other)).status, 404);
+    assert.equal((await audio(other)).status, 404);
+    const replay = await app.call(path + "/answers", answered, away);
+    assert.equal(replay.status, 200);
+    assert.equal(replay.data.turns.length, 1);
+    assert.equal(app.ai.calls, calls);
+    assert.deepEqual(await app.store.get("interviews", v.id), saved);
+    assert.deepEqual(await app.store.find("usage", {}, 10), usage);
+  } finally {
+    await app.close();
+  }
+});
+
+test("a demo session can be answered from a blocked country", async () => {
+  const app = await liveFixture();
+  try {
+    const headers = {
+      ...visitor("DE"),
+      ...(await app.register("demo@example.com")),
+    };
+    const { data: v } = await app.create(headers, false);
+    const result = await app.call(
+      "/api/interviews/" + v.id + "/answers",
+      { answer, requestId: randomUUID(), version: 0, consent: false },
+      headers,
+    );
+    assert.equal(result.status, 200);
+    assert.equal(result.data.turns.length, 1);
+    assert.equal(app.ai.calls, 0);
+  } finally {
+    await app.close();
+  }
 });

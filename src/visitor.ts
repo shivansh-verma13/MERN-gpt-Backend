@@ -1,6 +1,19 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { isIP } from "node:net";
 import type { Request } from "express";
+import type { Config } from "./app.js";
+
+// Google's free Gemini terms don't allow apps offered to people in the EEA,
+// the UK or Switzerland. Their territories with own codes are included too.
+const blockedCountries = new Set(
+  [
+    "AT BE BG HR CY CZ DK EE FI FR DE GR HU IE IT LV LT LU MT NL PL PT RO SK SI ES SE",
+    "IS LI NO GB CH",
+    "AX GF GP MQ RE YT MF GI GG JE IM",
+  ]
+    .join(" ")
+    .split(" "),
+);
 
 const sha256 = (value: string) => createHash("sha256").update(value).digest();
 
@@ -47,4 +60,13 @@ export function visitorOf(req: Request, secret?: string) {
         ? country
         : null,
   };
+}
+
+// An unknown country is not allowed, except in local development.
+export function liveAllowed(
+  req: Request,
+  config: Pick<Config, "production" | "proxySecret">,
+) {
+  const { country } = visitorOf(req, config.proxySecret);
+  return country ? !blockedCountries.has(country) : !config.production;
 }

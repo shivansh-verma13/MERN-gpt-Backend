@@ -10,7 +10,7 @@ import type { Store, User, Session } from "./types.js";
 import { hashPassword, checkPassword, secret, digest } from "./auth.js";
 import { registerInterviews } from "./interview-routes.js";
 import { createLimiter } from "./limits.js";
-import { visitorOf } from "./visitor.js";
+import { liveAllowed, visitorOf } from "./visitor.js";
 import type { InterviewGenerate, Transcribe } from "./interview.js";
 export type Config = {
   origin: string;
@@ -151,14 +151,16 @@ export function createApp(store: Store, config: Config) {
       });
     }),
   );
-  app.get("/api/config", (_req, res) =>
+  app.get("/api/config", (req, res) => {
+    const regionBlocked = config.mode === "live" && !liveAllowed(req, config);
     res.json({
       demoEnabled: config.demo,
-      mode: config.mode,
+      mode: regionBlocked ? "demo" : config.mode,
+      regionBlocked,
       dailyLimit: config.dailyLimit,
       provider: config.provider ?? "Demo",
-    }),
-  );
+    });
+  });
   app.post(
     "/api/auth/register",
     wrap(async (req, res) => {

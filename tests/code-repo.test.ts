@@ -578,16 +578,12 @@ test("skips files by name or type without losing completeness", async () => {
     files[`${folder}/deep/two.js`] = "x";
   }
   files["binary.dat"] = "a\0b";
-  files["latin1.txt"] = "x";
-  const gz = await archive(
-    { ...files, "latin1.txt": Buffer.from([0x63, 0xe9, 0x21]) },
-    ["link.ts", "node_modules/link"],
-  );
+  const gz = await archive(files, ["link.ts", "node_modules/link"]);
   const snapshot = await open(await github({ [LOAD]: download(gz) }));
   assert.deepEqual(paths(snapshot.files), Object.keys(project));
   assert.deepEqual(
     paths(snapshot.skipped),
-    [...skipped, ...folders, "binary.dat", "latin1.txt", "link.ts"].sort(),
+    [...skipped, ...folders, "binary.dat", "link.ts"].sort(),
   );
   assert.equal(snapshot.complete, true);
 });
@@ -617,6 +613,40 @@ test("skips files with keys in them and never repeats the key", () => {
     ["sk", `-${fill(48)}`],
     ["sk", `-proj-${fill(80)}`],
   ].map((parts) => parts.join(""));
+  // Real keys often follow an escape or a name, with nothing in between.
+  const [github, pat, google, secret, aws, temporary, openai] = [
+    ["ghp", `_${fill(36)}`],
+    ["github", `_pat_${fill(82)}`],
+    ["AI", `za${fill(35)}`],
+    ["GOC", `SPX-${fill(28)}`],
+    ["AK", `IA${"A2B3".repeat(4)}`],
+    ["AS", `IA${"A2B3".repeat(4)}`],
+    ["sk", `-${fill(48)}`],
+  ].map((parts) => parts.join("")) as [
+    string,
+    string,
+    string,
+    string,
+    string,
+    string,
+    string,
+  ];
+  keys.push(
+    `x\\n${github}`,
+    `t%3D${github}`,
+    `x\\n${pat}`,
+    `x_${google}`,
+    `x\\n${google}`,
+    `id${secret}`,
+    `x\\n${aws}`,
+    `t%3D${aws}`,
+    `t%20${temporary}`,
+    `x\\n${openai}`,
+    `x\\r${openai}`,
+    `x\\t${openai}`,
+    `t%3d${openai}`,
+    `key_${openai}`,
+  );
   for (const key of keys) {
     const picked = selectFiles(
       entries({ "config.ts": `const k = "${key}";\n` }),
@@ -634,6 +664,7 @@ test("skips files with keys in them and never repeats the key", () => {
     "const token = process.env.GITHUB_TOKEN; // ghp_... or github_pat_...",
     "const AIzaPrefix = 'AIza'; const prefix = 'AKIA';",
     "-----BEGIN PUBLIC KEY-----",
+    `task-${fill(40)} risk-${fill(40)} desk-proj-${fill(40)}`,
     "if (key.startsWith('sk-')) return maskApiKeyForDisplayInTheSettingsPage;",
   ].join("\n");
   assert.equal(selectFiles(entries({ "a.ts": ordinary }), "").files.length, 1);
@@ -653,4 +684,161 @@ test("takes only the chosen folder", () => {
   assert.deepEqual(paths(picked.files), ["src/a.ts"]);
   assert.deepEqual(picked.skipped, []);
   assert.equal(picked.complete, false);
+});
+
+test("says when source is not UTF-8 rather than calling it binary", () => {
+  const latin1 = Buffer.from("<?php // caf\xe9", "latin1");
+  const picked = selectFiles(entries({ "login.php": latin1 }), "");
+  assert.deepEqual(picked.skipped, [
+    { path: "login.php", reason: "not UTF-8 text" },
+  ]);
+  assert.equal(picked.complete, false);
+
+  const binary = selectFiles(entries({ "a.dat": Buffer.from([0xe9, 0]) }), "");
+  assert.equal(binary.skipped[0]!.reason, "binary file");
+  assert.equal(binary.complete, true);
+});
+
+test("skips files whose names end in .env", () => {
+  const picked = selectFiles(
+    entries({ "prod.env": "A=1", "a/Dev.ENV": "A=1", "a.env.ts": "x" }),
+    "",
+  );
+  assert.deepEqual(paths(picked.files), ["a.env.ts"]);
+  assert.deepEqual(paths(picked.skipped), ["a/Dev.ENV", "prod.env"]);
+  assert.equal(picked.complete, true);
+});
+
+test("tracks at most 1,000 folders and lists the 50 largest", () => {
+  const files: Record<string, string> = {};
+  for (let i = 0; i < 1000; i++) files[`d${i}/a.ts`] = "x".repeat(1 + (i % 7));
+  files["late/a.ts"] = "x".repeat(100 * KB);
+  files["d0/b.ts"] = "x".repeat(50 * KB);
+  assert.throws(
+    () => selectFiles(entries(files), ""),
+    (error) => {
+      assert.ok(error instanceof RepoError);
+      assert.equal(error.code, "too_much_text");
+      assert.equal(error.folders.length, 50);
+      assert.equal(error.folders[0]!.path, "d0");
+      assert.ok(!paths(error.folders).includes("late"));
+      return true;
+    },
+  );
+});
+
+test("refuses an archive with more than 50,000 entries", async () => {
+  // One directory header over and over, built without packing each one.
+  const directory = tar.pack();
+  directory.entry({ name: "repo-main/d/", type: "directory" });
+  directory.finalize();
+  const header = (await buffer(directory)).subarray(0, 512);
+  const padded = async (count: number) => {
+    const pack = tar.pack();
+    for (const [path, text] of Object.entries(project))
+      pack.entry({ name: `repo-main/${path}` }, text);
+    pack.finalize();
+    const padding = Array<Buffer>(count - 3).fill(header);
+    return gzipSync(Buffer.concat([...padding, await buffer(pack)]));
+  };
+  const routes = async (count: number) =>
+    github({ [LOAD]: download(await padded(count)) });
+
+  assert.equal((await open(await routes(50_000))).files.length, 3);
+  await fails(open(await routes(50_001)), "too_big");
+});
+
+test("does not blame GitHub for a bug, and still cancels the download", async (t) => {
+  const bug = new TypeError("bug");
+  const original = String.prototype.replaceAll;
+  t.mock.method(
+    String.prototype,
+    "replaceAll",
+    function (this: string, search: string, replacement: string) {
+      if (this.includes("BOOM")) throw bug;
+      return original.call(this, search, replacement);
+    },
+  );
+  const gz = await archive({ "a.ts": "BOOM" });
+  let cancelled = false;
+  const body = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new Uint8Array(gz));
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  const server = await github({ [LOAD]: () => new Response(body) });
+  await assert.rejects(open(server), (error) => error === bug);
+  assert.equal(cancelled, true);
+});
+
+test("still reports a broken reply from GitHub as a GitHub problem", async () => {
+  const repo = `${API}/repos/a/b`;
+  const broken: Reply = () =>
+    new Response(
+      new ReadableStream({
+        pull(controller) {
+          controller.error(new Error("secret detail"));
+        },
+      }),
+    );
+  for (const routes of [
+    { [repo]: json(null) },
+    { [repo]: broken },
+    { [`${repo}/commits/main`]: broken },
+    { [repo]: moved("http://[") },
+    { [LOAD]: broken },
+    { [LOAD]: download(gzipSync(Buffer.alloc(100, 7))) },
+  ])
+    await fails(open(await github(routes)), "github_unavailable");
+});
+
+test("says when .gitattributes keeps files out of the download", async () => {
+  for (const [path, folder] of [
+    [".gitattributes", ""],
+    ["src/.gitattributes", ""],
+    ["docs/.gitattributes", "/tree/main/src"],
+    ["vendor/x/.gitattributes", ""],
+  ] as const) {
+    const server = await github(
+      {},
+      { ...project, [path]: "# note\r\n/tests export-ignore\r\n" },
+    );
+    const snapshot = await open(server, folder);
+    const notes = snapshot.skipped.filter((item) =>
+      /download/.test(item.reason),
+    );
+    assert.deepEqual(paths(notes), [path]);
+    assert.equal(snapshot.complete, false);
+  }
+
+  const two = selectFiles(
+    entries({
+      ".gitattributes": "a export-ignore",
+      "b/.gitattributes": "b export-ignore",
+    }),
+    "",
+  );
+  assert.equal(two.skipped.length, 1);
+
+  const harmless = [
+    "# /tests export-ignore",
+    "  # export-ignore",
+    "*.ts text eol=lf",
+    "*.md -export-ignore",
+    "export-ignore text",
+    "a export-ignored",
+  ].join("\n");
+  const picked = selectFiles(entries({ ".gitattributes": harmless }), "");
+  assert.deepEqual(picked.skipped, []);
+  assert.equal(picked.complete, true);
+
+  // Too long to check all of it, so it cannot be ruled out.
+  const long = selectFiles(
+    entries({ ".gitattributes": "#".repeat(201 * KB) }),
+    "",
+  );
+  assert.equal(long.complete, false);
 });

@@ -547,6 +547,7 @@ const fragments: [string, string, boolean][] = [
   ["It trusts the proxy, unless it is off.", "It trusts the proxy", true],
   ["It trusts the proxy only on Netlify.", "It trusts the proxy", true],
   ["It is unsafe here", "safe here", true],
+  ["The size is checked, but only for images.", "The size is checked", true],
   ["It is not slow, it trusts the proxy.", "it trusts the proxy", false],
   ["It never waits but it trusts them.", "it trusts them", false],
   ["It trusts the proxy. If not, it stops.", "It trusts the proxy.", false],
@@ -563,19 +564,65 @@ const fragments: [string, string, boolean][] = [
 for (const [answer, text, cut] of fragments)
   test(`"${text}" from "${answer}" is ${cut ? "cut short" : "whole"}`, async () => {
     const { checked, requests } = await check(
-      [reply(verdict([claim({ text, result: "contradicted" })]))],
+      [reply(verdict([claim({ text })]))],
       { answer },
     );
     if (cut) assertUnsettled(checked, "removed");
-    else assert.equal(checked.claims[0].result, "contradicted");
+    else assert.equal(checked.claims[0].result, "supported");
     assert.equal(requests.length, cut ? 2 : 1);
+  });
+
+const PROXY_CLAIM = "trust every proxy";
+const hidden: [string, string?][] = [
+  ["It does not do two things: trust every proxy and check sizes."],
+  ["It never does these:\n- log\n- trust every proxy"],
+  [
+    "It is not true that: everyone gets five tries.",
+    "everyone gets five tries.",
+  ],
+  ["It does not \u2014 by design \u2014 trust every proxy."],
+  ["It doesn't check sizes, trust every proxy, or log."],
+  ["It never does these:\r\n\r\n- log\r\n- trust every proxy"],
+  ["It never does these:\n1. Log bodies.\n2. trust every proxy."],
+  ["It never does these:\n\n- trust every proxy", "- trust every proxy"],
+  ["It is not slow but it trusts them.", "it trusts them"],
+];
+for (const [answer, text = PROXY_CLAIM] of hidden)
+  test(`an earlier negation keeps this from being contradicted: ${JSON.stringify(answer)}`, async () => {
+    const { checked, requests } = await check(
+      [reply(verdict([claim({ text, result: "contradicted" })]))],
+      { answer },
+    );
+    assertUnsettled(checked, "removed");
+    assert.equal(requests.length, 2);
+  });
+
+for (const [answer, text = answer] of [
+  ["It does not trust any proxy."],
+  ["It is not slow. It trusts every proxy.", "It trusts every proxy."],
+  ["It is not slow\n\nIt trusts every proxy", "It trusts every proxy"],
+  ["It never does this:\n- log\n\nIt trusts them.", "It trusts them."],
+  ["It does not trust it: no. We trust it", "trust it"],
+])
+  test(`a whole sentence can be contradicted: ${JSON.stringify(answer)}`, async () => {
+    const { checked, requests } = await check(
+      [reply(verdict([claim({ text, result: "contradicted" })]))],
+      { answer },
+    );
+    assert.equal(checked.claims[0].result, "contradicted");
+    assert.equal(requests.length, 1);
   });
 
 for (const text of [
   "Nothing checks the size.",
   "Nobody ever validates the file",
   "No one in this code verifies it",
-  "Nowhere is the size limited",
+  "Nowhere do we limit the size",
+  "Nothing removes old files.",
+  "Nothing ever retries it",
+  "Nobody sanitizes the text",
+  "Nothing here logs the error",
+  "Nothing caught it",
 ])
   test(`"${text}" needs a search to support it`, async () => {
     const { checked, requests } = await check(
@@ -593,6 +640,10 @@ const ordinary: [string, string?][] = [
   ["Nobody with an expired session gets in."],
   ["An expired session never gets past the check, it returns 401."],
   ["Nobody gets in because verify checks the token."],
+  ["Nobody can use an expired session."],
+  ["Nobody else can call it without a session."],
+  ["Nothing is called until the user signs in."],
+  ["Nobody with a deleted account signs in."],
   [
     "It isn\u2019t per person \u2014 everyone behind the proxy shares the five tries. That's because the header is deleted.",
     "everyone behind the proxy shares the five tries",

@@ -249,13 +249,25 @@ const CLAUSE_END =
   /[.!?;:,](?=\s)|\s[-\u2010-\u2015\u2212]+(?=\s)|\n\s*\n|\n\s*(?:[*\u2022]|\d+[.)])\s|\b(?:but|and|so|because|since)\b/i;
 const TURNS =
   /\b(?:not|cannot|never|no|without|nothing|nobody|nowhere|none|only|unless|if|except)\b|n['\u2019]t\b|\b(?:do|does|did|is|are|was|were|ca|wo)nt\b/i;
-const CONDITION_NEXT = /^(?!\s*\n\s*\n)\s*,?\s*(?:unless|only|if|except)\b/i;
+const CONDITION_NEXT =
+  /^(?!\s*\n\s*\n)\s*,?\s*(?:(?:but|and)\s+)?(?:unless|only|if|except)\b/i;
+
+const LIST_MARK = /^(?:[-*\u2010-\u2015\u2022]|\d+[.)])\s/;
+const LIST_ITEM = /[.!?]?\s*\n\s*(?:[-*\u2010-\u2015\u2022]|\d+[.)])\s/g;
+
+// What comes before a claim in its sentence. A list belongs to the line that leads into it.
+const sentenceBefore = (before: string, claim: string) =>
+  (before + (LIST_MARK.exec(claim)?.[0] ?? ""))
+    .replace(LIST_ITEM, ", ")
+    .split(/[.!?](?=\s)|\n\s*\n/)
+    .at(-1)!;
 
 // What makes two claims the same: letter case and a final full stop don't count.
 const keyOf = (claim: string) => plain(claim.trim()).text.replace(/\.$/, "");
 
 // The claim as the person wrote it, and whether what it leaves out turns its meaning.
-function findClaim(answer: string, claim: string) {
+// Calling a claim wrong is the worse mistake, so for that the whole sentence counts.
+function findClaim(answer: string, claim: string, result: Claim["result"]) {
   const { text: all, starts } = plain(answer);
   const wanted = keyOf(claim);
   const stopped = claim.trim().endsWith(".");
@@ -275,7 +287,11 @@ function findClaim(answer: string, claim: string) {
     if (/\w$/.test(before) && /^\w/.test(text)) continue;
     if (/\w$/.test(text) && /^\w/.test(after)) continue;
     const cut =
-      TURNS.test(before.split(CLAUSE_END).at(-1)!) ||
+      TURNS.test(
+        result === "contradicted"
+          ? sentenceBefore(before, text)
+          : before.split(CLAUSE_END).at(-1)!,
+      ) ||
       (!/[.!?;]$/.test(text) && CONDITION_NEXT.test(after));
     if (!cut) return { text, cut };
     fallback ??= { text, cut };
@@ -284,11 +300,16 @@ function findClaim(answer: string, claim: string) {
 }
 
 // Such as "nothing checks the size": the code lacks something, so a quote can't show it.
-const CODE_DOES =
-  "(?:check|limit|call|block)(?:s|ed|ing)?|(?:validat|handl|us)(?:es?|ed|ing)|verif(?:y|ies|ied|ying)|stop(?:s|ped|ping)?";
+const CODE_DOES = [
+  "(?:check|limit|call|block|clean|clear|reject|encrypt|test|protect|prevent)(?:s|ed|ing)?",
+  "(?:validat|handl|us|remov|delet|expir|refus|escap|saniti[sz])(?:es?|ed|ing)",
+  "(?:verif|retr)(?:y|ies|ied|ying)",
+  "stop(?:s|ped|ping)?|log(?:s|ged|ging)?|catch(?:es|ing)?|caught",
+].join("|");
 const SAME_CLAUSE = String.raw`(?!(?:but|and|so|because|since|who|without)\b)[^\s,;:!?]*[^\s.,;:!?]\s+`;
+// After "an" or "the" it is no verb: "nobody with an expired session gets in".
 const SAYS_MISSING = new RegExp(
-  String.raw`\b(?:nothing|nobody|nowhere|no[\s-]one)\s+(?:${SAME_CLAUSE}){0,4}(?:${CODE_DOES})\b`,
+  String.raw`\b(?:nothing|nobody|nowhere|no[\s-]one)\s+(?!(?:can|could|is|are|was|were|gets|else)\b)(?:${SAME_CLAUSE}){0,4}(?<!\b(?:an?|the|with)\s+)(?:${CODE_DOES})\b`,
   "i",
 );
 const DOCUMENT = /\.(?:mdx?|txt|rst)$/i;
@@ -310,7 +331,7 @@ function faults(round: Round, claim: Read): string[] {
   const found: string[] = [];
   if (cut)
     found.push(
-      'it leaves out a word such as "not", "only" or "if" beside it. Copy the whole statement',
+      'it leaves out a word such as "not", "only" or "if" from the same sentence. Copy the whole statement',
     );
   if (wrong.length) found.push(`${wrong.join("; ")}: ${QUOTE_ERROR}`);
   else if (!evidence.length && (result === "contradicted" || !absent.length))
@@ -453,7 +474,7 @@ export async function checkAnswer(
     const reasons: string[] = [];
     const read: Read[] = [];
     for (const claim of claims) {
-      const place = findClaim(answer, claim.text);
+      const place = findClaim(answer, claim.text, claim.result);
       if (!place) {
         reasons.push(
           `Claim ${short(claim.text)}: it is not an exact part of the answer`,

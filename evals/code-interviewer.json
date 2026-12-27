@@ -1,0 +1,283 @@
+[
+  {
+    "repo": "shivansh-verma13/MERN-gpt-Backend",
+    "sha": "64ca4b7f45b846a387268afb3c3b5820db02efa6",
+    "questions": [
+      {
+        "topic": "proxy",
+        "text": "Several people sign in through the Netlify site, which uses `createProxy` to reach the API. The API allows ten auth requests a minute. Whose requests count towards the same limit?",
+        "facts": [
+          "The limiter counts auth requests by `req.ip`, ten a minute.",
+          "`createProxy` passes on only six named headers, and none of them holds the visitor's address.",
+          "The app never turns on Express's trust proxy setting, so `req.ip` is the address of whatever connected to it.",
+          "So requests from different visitors count towards the same limit."
+        ],
+        "basis": [
+          {
+            "path": "netlify/functions/api.mjs",
+            "quote": "    const headers = {};\n    for (const [key, value] of Object.entries(event.headers || {}))\n      if ([\"origin\", \"cookie\", \"content-type\", \"x-csrf-token\", \"x-audio-consent\", \"x-interview-version\"].includes(key.toLowerCase()))\n        headers[key] = value;"
+          },
+          {
+            "path": "src/app.ts",
+            "quote": "    const key = (isAuth ? \"auth:\" : \"api:\") + (req.ip ?? \"unknown\");"
+          },
+          {
+            "path": "src/app.ts",
+            "quote": "    if (++b.count > (isAuth ? 10 : 100)) {"
+          }
+        ],
+        "correct": "Requests from different people count together. The limiter goes by `req.ip`, and `createProxy` only passes on six named headers, so the visitor's address never reaches the API and it can't tell them apart.",
+        "wrong": "Each person's requests count on their own. The limiter goes by `req.ip`, and `createProxy` passes on all of the visitor's headers, so their own address reaches the API and it can tell them apart."
+      },
+      {
+        "topic": "errors",
+        "text": "The `answers` route saves an answer, but the reply never reaches the browser. The browser sends the same request again with the same `requestId`. What does the route do?",
+        "facts": [
+          "The route looks for the `requestId` in the saved turns before it calls `generate`.",
+          "If it finds it, it returns the saved session straight away.",
+          "So there is no second turn, no second AI review and nothing more off the daily limit."
+        ],
+        "basis": [
+          {
+            "path": "src/interview-routes.ts",
+            "quote": "        if (interview.turns.some((t) => t.requestId === input.requestId))\n          return res.json(present(interview));"
+          },
+          {
+            "path": "src/interview-routes.ts",
+            "quote": "            task: \"review\",\n            profile: interview.profile,\n            question,\n            answer: input.answer,\n            allowFollowUp,"
+          },
+          {
+            "path": "src/interview-routes.ts",
+            "quote": "            ...interview.turns,\n            {\n              requestId: input.requestId,\n              question,\n              answer: input.answer,"
+          },
+          {
+            "path": "src/interview-routes.ts",
+            "quote": "      if ((await store.reserve(res.locals.user.id, day, config.dailyLimit)) < 0)"
+          }
+        ],
+        "correct": "It sends back the session it already saved. The route looks for that `requestId` in the saved turns before it goes near the AI, so there's no second turn and nothing more comes off the daily limit.",
+        "wrong": "It treats the retry as a new answer. The route sends the text to the AI again and adds a second turn to the session, so the retry uses up another one of the person's daily requests."
+      }
+    ]
+  },
+  {
+    "repo": "shivansh-verma13/ai-companion",
+    "sha": "84f693d5dc2b7ebd0fa0a8d04cf1c0da87a4bce8",
+    "questions": [
+      {
+        "topic": "data-flow",
+        "text": "`seedChatHistory` puts a companion's seed lines into its chat history. What happens to those lines in the prompt as the chat gets long?",
+        "facts": [
+          "Seed lines are saved with scores that count up from zero, and later messages with the current time, so seed lines come first.",
+          "`readLatestHistory` keeps only the last 30 entries.",
+          "Once there are 30 newer entries, no seed line is left in the prompt."
+        ],
+        "basis": [
+          {
+            "path": "lib/memory.ts",
+            "quote": "    let counter = 0;\n    for (const line of content) {\n      await this.history.zadd(key, {\n        score: counter,\n        member: line,\n      });\n      counter += 1;\n    }"
+          },
+          {
+            "path": "lib/memory.ts",
+            "quote": "      score: Date.now(),\n      member: text,"
+          },
+          {
+            "path": "lib/memory.ts",
+            "quote": "    result = result.slice(-30).reverse();\n    const recentChats = result.reverse().join(\"\\n\");"
+          },
+          {
+            "path": "app/api/chat/[chatID]/route.ts",
+            "quote": "    const recentChatHistory = await memoryManager.readLatestHistory(\n      companionKey\n    );"
+          }
+        ],
+        "correct": "They drop out of the prompt. Seed lines get scores that start from zero, so they sort before the real messages, and `readLatestHistory` only keeps the last 30 entries.",
+        "wrong": "They stay in every prompt. Seed lines sit at the start of the history, and `readLatestHistory` returns the whole history each time, so the companion sees them however long the chat gets."
+      },
+      {
+        "topic": "errors",
+        "text": "The Replicate call in the chat route fails. What gets saved as the companion's reply?",
+        "facts": [
+          "`.catch(console.error)` logs the error and returns undefined, so the code after it still runs.",
+          "`String()` turns undefined into the word \"undefined\".",
+          "That word is longer than one character, so it is saved as the companion's message."
+        ],
+        "basis": [
+          {
+            "path": "app/api/chat/[chatID]/route.ts",
+            "quote": "    const resp = String(\n      await model\n        .invoke("
+          },
+          {
+            "path": "app/api/chat/[chatID]/route.ts",
+            "quote": "        .catch(console.error)\n    );"
+          },
+          {
+            "path": "app/api/chat/[chatID]/route.ts",
+            "quote": "    if (response !== undefined && response.length > 1) {\n      memoryManager.writeToHistory(\"\" + response.trim(), companionKey);"
+          },
+          {
+            "path": "app/api/chat/[chatID]/route.ts",
+            "quote": "              content: response.trim(),\n              role: \"system\",\n              userId: user.id,"
+          }
+        ],
+        "correct": "The word \"undefined\" gets saved. `.catch(console.error)` logs the error and hands back undefined, `String()` turns that into text, and the route stores it like any other reply.",
+        "wrong": "Nothing gets saved as a reply. The error goes straight to the route's outer `catch`, which logs it and returns a 500, so the route stops before it gets to the code that stores replies."
+      }
+    ]
+  },
+  {
+    "repo": "shivansh-verma13/virallens-doc-chat",
+    "sha": "b7cc435c0bbd44b2358596ee7fdf1d67ed45a950",
+    "questions": [
+      {
+        "topic": "storage",
+        "text": "Someone uploads a newer version of a PDF that earlier chat answers quoted. What happens to those answers once the new version is ready?",
+        "facts": [
+          "`commitVersion` passes the older version IDs to `eraseAnswersCiting`.",
+          "That marks every answer citing them as removed, empties its claims and replaces its text with a notice.",
+          "So the old answers and their quotes are gone from the chat."
+        ],
+        "basis": [
+          {
+            "path": "apps/api/src/documents.ts",
+            "quote": "    `update app.messages set kind = 'removed', text = $3, claims = '[]', cited_version_ids = '{}'\n      where user_id = $1 and cited_version_ids && $2::uuid[]`,\n    [userId, versionIds, REMOVED_TEXT],"
+          },
+          {
+            "path": "apps/api/src/documents.ts",
+            "quote": "    const olderIds = older.map((o) => o.id);\n    await eraseAnswersCiting(c, userId, olderIds);"
+          }
+        ],
+        "correct": "They get wiped. `commitVersion` hands the older version IDs to `eraseAnswersCiting`, which empties the claims and quotes in those answers and puts a removal notice in place of the text.",
+        "wrong": "They stay as they were. `commitVersion` points the document at the new version and leaves saved messages alone, so those answers keep showing the text and quotes from the old PDF."
+      },
+      {
+        "topic": "data-flow",
+        "text": "A model claim cites a real quote, but the claim's only number appears elsewhere in the cited chunk, not in the quote. What does `verifyClaims` do with the claim?",
+        "facts": [
+          "`verifyClaims` collects numbers from the quote and from the whole cited chunk.",
+          "It drops a claim for its numbers when one of them is in neither.",
+          "So a number found elsewhere in the chunk doesn't stop the claim from being kept."
+        ],
+        "basis": [
+          {
+            "path": "apps/api/src/verify.ts",
+            "quote": "      for (const n of numbersIn(quote)) evidence.add(n);\n      for (const n of numbersIn(src.content)) evidence.add(n);"
+          },
+          {
+            "path": "apps/api/src/verify.ts",
+            "quote": "    const unsupported = [...numbersIn(claim.text)].some((n) => !evidence.has(n));\n    if (unsupported) continue;\n    kept.push({ text: claim.text, citations });"
+          }
+        ],
+        "correct": "It keeps the claim. `verifyClaims` collects numbers from the whole chunk as well as from the quote, so a number anywhere in that chunk counts as backed up.",
+        "wrong": "It drops the claim. `verifyClaims` collects numbers from the quote alone, so a number from another part of the chunk counts as unsupported and the claim is left out."
+      }
+    ]
+  },
+  {
+    "repo": "shivansh-verma13/IncidentPilot-AI",
+    "sha": "fa8463c3b9d9fe781c853ae9e3e4edb32ac6ce71",
+    "questions": [
+      {
+        "topic": "limits",
+        "text": "Cloud AI is on and nothing is cached. Two people investigate the same incident at the same moment. What does the second person get from `cachedInvestigation`?",
+        "facts": [
+          "The first request puts a row with no result in the cache for two minutes, and that row is the lease.",
+          "The second request can't take the lease, so it calls `investigate` with an empty environment.",
+          "With an empty environment cloud AI is off, so the second person gets the rules-based proposal straight away."
+        ],
+        "basis": [
+          {
+            "path": "worker/ai-cache.js",
+            "quote": " const lease=await db.prepare('INSERT INTO ai_investigation_cache(incident,expires,result) VALUES(?,?,NULL) ON CONFLICT(incident) DO UPDATE SET expires=excluded.expires,result=NULL WHERE ai_investigation_cache.expires<=? RETURNING incident').bind(cacheKey,now+120000,now).first();\n if(!lease)return investigate({},scenario);"
+          },
+          {
+            "path": "worker/cloud-ai.js",
+            "quote": " if(!cloudEnabled(env))return false;"
+          },
+          {
+            "path": "worker/cloud-ai.js",
+            "quote": " if(!await cloudAvailable(env))return null;"
+          },
+          {
+            "path": "worker/agent.js",
+            "quote": " let candidate=scenario.fix,reason='Restore the last healthy configuration.',source='rules';"
+          }
+        ],
+        "correct": "They get the rules-based proposal straight away, without the AI. The first request holds the cache row, so the second one can't take it and runs `investigate` with an empty environment, which turns cloud AI off.",
+        "wrong": "They get the same AI proposal as the first person, a little later. The first request holds the cache row, so the second one waits for it to finish and then reads the stored result out of the cache."
+      },
+      {
+        "topic": "data-flow",
+        "text": "The same incident is open in two tabs. One tab saves a new proposal. The other still shows the old one, and someone presses Approve there. What happens?",
+        "facts": [
+          "`src/Account.jsx` sends the proposal text that the tab is showing.",
+          "The approve update in `worker/accounts.js` needs that text to match the saved proposal.",
+          "The old text no longer matches, so no row changes and the person gets a 409."
+        ],
+        "basis": [
+          {
+            "path": "src/Account.jsx",
+            "quote": " {incident.proposal&&<div className=\"review-block\"><h3>Current proposal</h3><p className=\"preserve-text\">{incident.proposal}</p>{incident.stage==='proposed'&&<button className=\"blue-button\" disabled={busy} onClick={()=>action('approve',{confirm:true,proposal:incident.proposal})}>Approve this proposal</button>}</div>}"
+          },
+          {
+            "path": "worker/accounts.js",
+            "quote": "   const r=await db.prepare(\"UPDATE workspace_incidents SET stage='approved',updated=? WHERE id=? AND user_id=? AND stage='proposed' AND proposal=?\").bind(Date.now(),incident.id,user.id,String(body.proposal||'')).run();\n   return r.meta.changes?json({ok:true}):fail('Review the current proposal first.',409);"
+          }
+        ],
+        "correct": "The approval is refused with a 409. The tab sends the proposal text it's showing, and the update in `worker/accounts.js` needs that text to match what's saved, so the new proposal stays unapproved.",
+        "wrong": "The new proposal gets approved. The update in `worker/accounts.js` checks that the incident is at the proposed stage and ignores the text the tab was showing, so it approves whatever is saved."
+      }
+    ]
+  },
+  {
+    "repo": "shivansh-verma13/VideoMeetBackend",
+    "sha": "d1a049327e9486842604c85ec486eb1047ccf673",
+    "questions": [
+      {
+        "topic": "sign-in",
+        "text": "Someone is signed in on two devices. They reset their password on a third one with a recovery code. What happens on the first two?",
+        "facts": [
+          "`resetWithRecoveryCode` saves the new password and deletes every session of that account in one transaction.",
+          "Both account stores do this.",
+          "So the first two devices are signed out."
+        ],
+        "basis": [
+          {
+            "path": "public-auth/mongo-auth-store.js",
+            "quote": "          const updated = await accounts.findOneAndUpdate({ _id: key, recovery: digest },\n            { $set: { salt, expected, recovery: [] } }, opts);\n          if (!updated) return false;\n          await sessions.deleteMany({ id: updated.id }, opts);"
+          },
+          {
+            "path": "public-auth/auth-store.js",
+            "quote": "        passwordUpdate.run(salt,expected,current.id);\n        recoveryDelete.run(current.id);\n        revokeAll.run(current.id);"
+          },
+          {
+            "path": "public-auth/auth-store.js",
+            "quote": "  const revokeAll = db.prepare(\"DELETE FROM sessions WHERE id=?\");"
+          }
+        ],
+        "correct": "They're signed out. `resetWithRecoveryCode` saves the new password and deletes all of that account's sessions with it, so the cookies on those devices don't match a session any more.",
+        "wrong": "They stay signed in until their sessions run out. `resetWithRecoveryCode` saves the new password and leaves that account's sessions alone, so the cookies on those devices keep working."
+      },
+      {
+        "topic": "limits",
+        "text": "The host is connected to a call link in Chrome, then opens the same link in Firefox with the same account. What does `joinRoom` do?",
+        "facts": [
+          "Each person has one seat, and a seat holds one connection.",
+          "A new connection replaces the old one if the old one is gone, or if it sends the old one's `resume` token.",
+          "Chrome is still connected and Firefox doesn't have its token, so Firefox is refused as busy."
+        ],
+        "basis": [
+          {
+            "path": "public-auth/signaling.js",
+            "quote": "    const replace = Boolean(holderId) && (!liveSocket(holderId) || sameToken(resume, holder?.resume));\n    if (!rooms.attach(seat.key, user.id, socket.id, { replace })) return { ok: false, reason: \"busy\" };"
+          },
+          {
+            "path": "public-auth/call-rooms.js",
+            "quote": "      const current = room.seats.get(userId);\n      if (current && current !== socketId && !replace) return false;"
+          }
+        ],
+        "correct": "It turns Firefox away as busy, and Chrome keeps the seat. A new connection can take over if the old one is gone or if it sends the old one's `resume` token, and neither is true for Firefox.",
+        "wrong": "It gives the seat to Firefox and drops Chrome from the call link. The newest connection from an account always takes over that person's seat, so Chrome gets a `roomclosed` message."
+      }
+    ]
+  }
+]

@@ -13,3 +13,5 @@ web/
 
 .netlify/
 .function-verification/
+
+evals/results/

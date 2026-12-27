@@ -84,6 +84,12 @@ export function geminiAgent(
       signal.throwIfAborted();
       throw failure(error);
     }
+    // The same request would be blocked every time, so the run ends here.
+    if (response.promptFeedback?.blockReason)
+      throw new AgentError(
+        "invalid_output",
+        "Google's safety check refused this request.",
+      );
     const content = response.candidates?.[0]?.content;
     const parts = content?.parts ?? [];
     return {

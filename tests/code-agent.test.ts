@@ -249,15 +249,75 @@ test("the spare never takes the total past the budget", async () => {
   assert.equal(spare.left, 1);
 });
 
-test("the spare is only for a rejected submit", async () => {
+const unusable: [string, Reply][] = [
+  ["an empty reply", { calls: [], raw: undefined, tokens: 0 }],
+  [
+    "a reply in words only",
+    { calls: [], raw: { role: "model", parts: [{ text: "Hm." }] }, tokens: 1 },
+  ],
+  ["another tool", reply(read("5"))],
+];
+for (const [what, last] of unusable)
+  test(`${what} on the last request uses the spare`, async () => {
+    const reads = ["1", "2", "3", "4"].map((id) => reply(read(id)));
+    const { model, requests } = scripted(...reads, last, reply(answer("good")));
+    const spare = { left: 1 };
+    const budget = new Budget(12);
+    assert.equal(await run(model, { spare, budget }), "good");
+    assert.equal(requests.length, 6);
+    assert.equal(requests[5].mustCall, submit.name);
+    assert.equal(spare.left, 0);
+    assert.equal(budget.used, 6);
+  });
+
+test("the spare is used once even when its reply is unusable too", async () => {
   const { model, requests } = scripted(reply(read("1")));
   const spare = { left: 1 };
   await assert.rejects(
     run(model, { maxRequests: 2, spare }),
     code("invalid_output"),
   );
-  assert.equal(requests.length, 2);
-  assert.equal(spare.left, 1);
+  assert.equal(requests.length, 3);
+  assert.equal(spare.left, 0);
+});
+
+test("invalid_output carries the last error from accept as its cause", async () => {
+  const thrown: Error[] = [];
+  const failing = () => {
+    const error = new Error(`broken ${thrown.length}`);
+    thrown.push(error);
+    throw error;
+  };
+  const rejectedThenEmpty = scripted(reply(answer("bad")), {
+    calls: [],
+    raw: undefined,
+    tokens: 0,
+  });
+  await assert.rejects(
+    run(rejectedThenEmpty.model, { accept: failing, maxRequests: 2 }),
+    (error) => {
+      assert.ok(code("invalid_output")(error));
+      assert.equal((error as Error).cause, thrown.at(-1));
+      assert.equal((error as Error).message.includes("broken"), false);
+      return true;
+    },
+  );
+
+  // A model that ends the run itself, after a rejected submit.
+  let requests = 0;
+  const refusing: AgentModel = async () => {
+    if (requests++) throw new AgentError("invalid_output", "Refused.");
+    return reply(answer("bad"));
+  };
+  await assert.rejects(
+    run(refusing, { accept: failing }),
+    (error) => (error as Error).cause === thrown.at(-1),
+  );
+
+  await assert.rejects(
+    run(scripted(reply(read("1"))).model, { maxRequests: 1 }),
+    (error) => (error as Error).cause === undefined,
+  );
 });
 
 test("a reply with no call is asked again and counts as a request", async () => {
@@ -485,14 +545,13 @@ test("sends the tools and sends back Gemini's content and results", async (t) =>
   assert.deepEqual(Object.keys(missing.response as object), ["error"]);
 });
 
-test("an empty or blocked reply has no content to send back", async (t) => {
+test("an empty reply has no content to send back", async (t) => {
   const replies = [
     { candidates: [{ content: { role: "model" }, finishReason: "STOP" }] },
     { candidates: [{ content: { role: "model", parts: [] } }] },
-    { promptFeedback: { blockReason: "SAFETY" } },
   ];
   network(t, () => json(replies.shift()));
-  for (let i = 0; i < 3; i++)
+  for (let i = 0; i < 2; i++)
     assert.deepEqual(await ask(), { calls: [], raw: undefined, tokens: 0 });
 });
 
@@ -546,6 +605,22 @@ test("a network failure is unavailable", async (t) => {
 
 test("an unreadable reply is unavailable", async (t) => {
   await failure(t, () => new Response("SECRET REPLY"), "unavailable");
+});
+
+test("a blocked request ends the run without spending more", async (t) => {
+  const message = await failure(
+    t,
+    () =>
+      json({
+        promptFeedback: {
+          blockReason: "PROHIBITED_CONTENT",
+          blockReasonMessage: "SECRET REPLY",
+        },
+      }),
+    "invalid_output",
+  );
+  assert.match(message, /safety check refused/i);
+  assert.equal(message.includes("PROHIBITED_CONTENT"), false);
 });
 
 test("the caller's abort is passed on, not reported as unavailable", async (t) => {

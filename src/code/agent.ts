@@ -72,7 +72,7 @@ export async function runAgent<T>({
   const messages: Message[] = [{ role: "user", text: prompt }];
   const offered = [...tools.definitions, submit];
   let sent = 0;
-  let rejected = false;
+  let refusal: unknown;
 
   for (;;) {
     signal.throwIfAborted();
@@ -82,13 +82,13 @@ export async function runAgent<T>({
     // With nothing sent yet and no room, take() below reports the budget.
     if (own > 0 && (room > 0 || !sent)) {
       if (Math.min(own, room) === 1) mustCall = submit.name;
-    } else if (rejected && room > 0 && spare.left > 0) {
+    } else if (room > 0 && spare.left > 0) {
+      // One more try for the round, whatever was wrong with the last reply.
       spare.left -= 1;
       mustCall = submit.name;
     } else break;
     budget.take();
     sent += 1;
-    rejected = false;
 
     let reply;
     try {
@@ -101,6 +101,8 @@ export async function runAgent<T>({
       });
     } catch (error) {
       signal.throwIfAborted();
+      if (error instanceof AgentError && error.code === "invalid_output")
+        error.cause ??= refusal;
       throw error;
     }
     signal.throwIfAborted();
@@ -123,7 +125,7 @@ export async function runAgent<T>({
         try {
           return accept(args);
         } catch (error) {
-          rejected = true;
+          refusal = error;
           output = {
             error: error instanceof Error ? error.message : String(error),
           };
@@ -142,8 +144,11 @@ export async function runAgent<T>({
     messages.push({ role: "tool", results });
   }
 
-  throw new AgentError(
+  const failed = new AgentError(
     "invalid_output",
     "The AI did not give a usable answer in the requests it had.",
   );
+  // What `accept` last threw, so that a fault in it can be traced.
+  failed.cause = refusal;
+  throw failed;
 }

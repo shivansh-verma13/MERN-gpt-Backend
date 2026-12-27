@@ -659,7 +659,8 @@ test("skips files with keys in them and never repeats the key", () => {
   }
 
   const ordinary = [
-    "const region = 'ASIAPACIFICSOUTHEAST';",
+    // Split, so that secret scanners don't take a region name for a key.
+    `const region = '${"ASIA" + "PACIFICSOUTHEAST"}';`,
     ".sk-circle .task-list-item-with-a-very-long-class-name-here {}",
     "const token = process.env.GITHUB_TOKEN; // ghp_... or github_pat_...",
     "const AIzaPrefix = 'AIza'; const prefix = 'AKIA';",

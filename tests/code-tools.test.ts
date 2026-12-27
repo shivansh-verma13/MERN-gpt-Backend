@@ -1,0 +1,294 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { locate, provedAbsent } from "../src/code/evidence.js";
+import { createTools, type Ledger } from "../src/code/tools.js";
+import type { Snapshot } from "../src/code/types.js";
+
+const numbered = (count: number) =>
+  Array.from({ length: count }, (_, i) => `const value${i + 1} = ${i + 1};`);
+
+type Line = { line: number; text: string; cut?: boolean; path: string };
+
+// Whichever of these fields the tool being tested returns.
+type Output = {
+  error: string;
+  files: { path: string; lines: number }[];
+  skipped: { path: string; reason: string }[];
+  complete: boolean;
+  lines: Line[];
+  to: number;
+  totalLines: number;
+  results: Line[];
+  hits: number;
+  more: boolean;
+};
+
+type Schema = { type: string; required?: string[]; properties: object };
+
+function setup(extra: Partial<Snapshot> = {}) {
+  const repeated = numbered(100);
+  repeated[9] = repeated[89] = "return await save(item);";
+  const snapshot: Snapshot = {
+    owner: "a",
+    repo: "b",
+    sha: "abc",
+    folder: "",
+    files: [
+      {
+        path: "src/app.ts",
+        text: "const A.B = call();\nif (a.b(1)) {\n  stop();\n}\n",
+      },
+      { path: "src/big.ts", text: `${numbered(500).join("\n")}\n` },
+      { path: "src/empty.ts", text: "" },
+      { path: "src/repeat.ts", text: repeated.join("\n") },
+    ],
+    skipped: [
+      { path: "node_modules", reason: "dependency or build folder" },
+      { path: "src/logo.png", reason: "image" },
+    ],
+    complete: true,
+    ...extra,
+  };
+  const ledger: Ledger = { opened: [], searches: [] };
+  const tools = createTools(snapshot, ledger);
+  const run = (name: string, args: unknown) => {
+    const result = tools.run(name, args);
+    return { output: result.output as Output, step: result.step };
+  };
+  return { snapshot, ledger, tools, run };
+}
+
+test("describes three tools with schemas made from their arguments", () => {
+  const { definitions } = setup().tools;
+  assert.deepEqual(
+    definitions.map((tool) => tool.name),
+    ["list_files", "read_file", "search_code"],
+  );
+  for (const { description, schema } of definitions) {
+    assert.ok(description.length > 20);
+    assert.equal((schema as Schema).type, "object");
+  }
+  assert.deepEqual((definitions[1].schema as Schema).required, ["path"]);
+  assert.deepEqual(Object.keys((definitions[1].schema as Schema).properties), [
+    "path",
+    "from",
+    "to",
+  ]);
+});
+
+test("list_files gives line counts, skipped entries and completeness", () => {
+  const { run } = setup();
+  const all = run("list_files", { folder: "" });
+  assert.deepEqual(
+    all.output.files.map((file) => [file.path, file.lines]),
+    [
+      ["src/app.ts", 4],
+      ["src/big.ts", 500],
+      ["src/empty.ts", 0],
+      ["src/repeat.ts", 100],
+    ],
+  );
+  assert.equal(all.output.skipped.length, 2);
+  assert.equal(all.output.complete, true);
+  assert.equal(all.step, "Listed the files in the whole repo");
+
+  const src = run("list_files", { folder: "src" });
+  assert.equal(src.output.files.length, 4);
+  assert.deepEqual(src.output.skipped, [
+    { path: "src/logo.png", reason: "image" },
+  ]);
+  assert.equal(src.step, "Listed the files in src");
+
+  const left = run("list_files", { folder: "node_modules" });
+  assert.deepEqual(left.output.files, []);
+  assert.equal(left.output.skipped.length, 1);
+
+  for (const folder of ["sr", "src/", "src/app.ts", "src/logo.png", "lib"])
+    assert.ok(run("list_files", { folder }).output.error, folder);
+});
+
+test("read_file returns numbered lines, at most 200 of them", () => {
+  const { run, ledger } = setup();
+  const some = run("read_file", { path: "src/big.ts", from: 60, to: 95 });
+  assert.equal(some.output.lines.length, 36);
+  assert.deepEqual(some.output.lines[0], {
+    line: 60,
+    text: "const value60 = 60;",
+  });
+  assert.equal(some.output.totalLines, 500);
+  assert.equal(some.step, "Opened src/big.ts, lines 60 to 95");
+
+  assert.equal(run("read_file", { path: "src/big.ts" }).output.to, 200);
+  const long = run("read_file", { path: "src/big.ts", from: 2, to: 400 });
+  assert.equal(long.output.lines.length, 200);
+  assert.equal(long.output.to, 201);
+
+  const end = run("read_file", { path: "src/big.ts", from: 490, to: 600 });
+  assert.equal(end.output.lines.length, 11);
+  assert.equal(end.output.to, 500);
+  assert.deepEqual(ledger.opened, [
+    { path: "src/big.ts", from: 60, to: 95 },
+    { path: "src/big.ts", from: 1, to: 200 },
+    { path: "src/big.ts", from: 2, to: 201 },
+    { path: "src/big.ts", from: 490, to: 500 },
+  ]);
+
+  for (const [path, total] of [
+    ["src/big.ts", 500],
+    ["src/empty.ts", 0],
+  ] as const) {
+    const past = run("read_file", { path, from: 501 });
+    assert.deepEqual(past.output.lines, []);
+    assert.equal(past.output.totalLines, total);
+  }
+  assert.equal(ledger.opened.length, 4);
+});
+
+test("read_file cuts a very long line and says so beside the code", () => {
+  const files = [{ path: "a.ts", text: `${"x".repeat(1001)}\nshort` }];
+  const { lines } = setup({ files }).run("read_file", {
+    path: "a.ts",
+  }).output;
+  assert.deepEqual(lines, [
+    { line: 1, text: "x".repeat(1000), cut: true },
+    { line: 2, text: "short" },
+  ]);
+});
+
+test("search_code matches plain text, ignoring letter case", () => {
+  const { run, ledger } = setup();
+  const found = run("search_code", { text: "a.b(" });
+  assert.equal(found.output.hits, 1);
+  assert.deepEqual(found.output.results, [
+    { path: "src/app.ts", line: 2, text: "if (a.b(1)) {" },
+  ]);
+  assert.equal(found.output.more, false);
+  assert.equal(found.step, 'Searched the code for "a.b(", 1 matching line');
+  assert.equal(run("search_code", { text: "a.b" }).output.hits, 2);
+
+  const many = run("search_code", { text: "CONST VALUE" });
+  assert.equal(many.output.results.length, 30);
+  assert.equal(many.output.hits, 598);
+  assert.equal(many.output.more, true);
+  assert.deepEqual(ledger.searches, [
+    { text: "a.b(", hits: 1 },
+    { text: "a.b", hits: 2 },
+    { text: "CONST VALUE", hits: 598 },
+  ]);
+});
+
+test("search_code keeps the match visible when it cuts a line", () => {
+  for (const [before, after] of [
+    [500, 500],
+    [0, 500],
+    [500, 0],
+  ]) {
+    const text = "x".repeat(before) + "needle" + "y".repeat(after);
+    const { run } = setup({ files: [{ path: "a.ts", text }] });
+    const [result] = run("search_code", { text: "needle" }).output.results;
+    assert.equal(result.text.length, 300);
+    assert.ok(result.text.includes("needle"));
+    assert.ok(text.includes(result.text));
+    assert.equal(result.cut, true);
+  }
+});
+
+test("search_code refuses text that could wrongly prove absence", () => {
+  const { run, ledger } = setup();
+  for (const text of ["stop();\n}", "a\rb", "", "a", "  x  "]) {
+    const result = run("search_code", { text });
+    assert.ok(result.output.error, JSON.stringify(text));
+    assert.ok(result.step);
+  }
+  assert.deepEqual(ledger.searches, []);
+});
+
+test("bad calls give an error and a step, and never throw", () => {
+  const { run, ledger } = setup();
+  const read = "read_file";
+  for (const [name, args] of [
+    [read, { path: "../package.json" }],
+    [read, { path: "/etc/passwd" }],
+    [read, { path: "./src/app.ts" }],
+    [read, { path: "src/none.ts" }],
+    [read, { path: "src/app.ts", from: 5, to: 4 }],
+    [read, { path: "src/app.ts", from: 0 }],
+    [read, { path: "src/app.ts", from: 1.5 }],
+    [read, { path: "src/app.ts", from: "1" }],
+    [read, { path: "src/app.ts", start: 2 }],
+    [read, { path: 7 }],
+    [read, null],
+    ["list_files", {}],
+    ["list_files", "src"],
+    ["search_code", { text: ["ab"] }],
+    ["delete_file", { path: "src/app.ts" }],
+    ["toString", {}],
+  ] as const) {
+    const result = run(name, args);
+    assert.equal(typeof result.output.error, "string", JSON.stringify(args));
+    assert.ok(result.step);
+    assert.doesNotMatch(result.step, /[{}_]/);
+  }
+  assert.deepEqual(ledger, { opened: [], searches: [] });
+
+  const long = "z".repeat(5000);
+  for (const result of [
+    run(long, {}),
+    run(read, { path: long }),
+    run("list_files", { folder: long }),
+    run("search_code", { text: long }),
+  ])
+    assert.ok(result.step.length < 150);
+});
+
+test("locate finds an exact quote and works out its lines", () => {
+  const { snapshot, ledger } = setup();
+  const find = (quote: string, path = "src/app.ts") =>
+    locate(snapshot, ledger, path, quote);
+  const expected = {
+    path: "src/app.ts",
+    from: 2,
+    to: 3,
+    quote: "if (a.b(1)) {\n  stop();",
+  };
+  assert.deepEqual(find("if (a.b(1)) {\n  stop();"), expected);
+  assert.deepEqual(find("\r\n  if (a.b(1)) {\r\n  stop();  \n\n"), expected);
+  assert.equal(find("if (a.b(2)) {\n  stop();"), null);
+  assert.equal(find("if (a.b(1)) {\n stop();"), null);
+  assert.equal(find("IF (a.b(1)) {"), null);
+  assert.equal(find("if (a.b(1)) {", "src/big.ts"), null);
+  assert.equal(find("if (a.b(1)) {", "./src/app.ts"), null);
+  // Seven and eight characters that are not spaces.
+  assert.equal(find("  stop();  "), null);
+  assert.equal(find("stop();\n}")?.from, 3);
+});
+
+test("locate prefers the occurrence the interviewer opened", () => {
+  const { snapshot, ledger, run } = setup();
+  const line = () =>
+    locate(snapshot, ledger, "src/repeat.ts", "return await save(item);")?.from;
+  assert.equal(line(), 10);
+  run("read_file", { path: "src/repeat.ts", from: 80, to: 100 });
+  assert.equal(line(), 90);
+  run("read_file", { path: "src/big.ts", from: 1, to: 20 });
+  assert.equal(line(), 90);
+  run("read_file", { path: "src/repeat.ts", from: 1, to: 20 });
+  assert.equal(line(), 10);
+});
+
+test("provedAbsent needs a complete snapshot and a search with no hits", () => {
+  const { snapshot, ledger, run } = setup();
+  assert.equal(provedAbsent(snapshot, ledger, "rateLimit"), false);
+  run("search_code", { text: "rateLimit" });
+  run("search_code", { text: "stop" });
+  assert.equal(provedAbsent(snapshot, ledger, "rateLimit"), true);
+  assert.equal(provedAbsent(snapshot, ledger, "RATELIMIT"), true);
+  assert.equal(provedAbsent(snapshot, ledger, "rate"), false);
+  assert.equal(provedAbsent(snapshot, ledger, "rateLimit("), false);
+  assert.equal(provedAbsent(snapshot, ledger, "rate.imit"), false);
+  assert.equal(provedAbsent(snapshot, ledger, "stop"), false);
+  assert.equal(
+    provedAbsent({ ...snapshot, complete: false }, ledger, "rateLimit"),
+    false,
+  );
+});

@@ -586,6 +586,10 @@ const hidden: [string, string?][] = [
   ["It never does these:\n1. Log bodies.\n2. trust every proxy."],
   ["It never does these:\n\n- trust every proxy", "- trust every proxy"],
   ["It is not slow but it trusts them.", "it trusts them"],
+  ["You'd think we trust every proxy, but we don't.", "we trust every proxy"],
+  ["Does it trust every proxy? It does not trust every proxy."],
+  ["We trust every proxy. It does not trust every proxy."],
+  ["No, it does not trust every proxy."],
 ];
 for (const [answer, text = PROXY_CLAIM] of hidden)
   test(`an earlier negation keeps this from being contradicted: ${JSON.stringify(answer)}`, async () => {
@@ -602,7 +606,10 @@ for (const [answer, text = answer] of [
   ["It is not slow. It trusts every proxy.", "It trusts every proxy."],
   ["It is not slow\n\nIt trusts every proxy", "It trusts every proxy"],
   ["It never does this:\n- log\n\nIt trusts them.", "It trusts them."],
-  ["It does not trust it: no. We trust it", "trust it"],
+  ["No, it trusts every proxy.", "it trusts every proxy"],
+  ["It is slow.\nNo, it trusts every proxy.", "it trusts every proxy"],
+  ["It trusts every proxy. It does not log.", "It trusts every proxy."],
+  ["It trusts every proxy. It does not log.", "It trusts every proxy"],
 ])
   test(`a whole sentence can be contradicted: ${JSON.stringify(answer)}`, async () => {
     const { checked, requests } = await check(
@@ -623,6 +630,7 @@ for (const text of [
   "Nobody sanitizes the text",
   "Nothing here logs the error",
   "Nothing caught it",
+  "Nothing logs failed payments.",
 ])
   test(`"${text}" needs a search to support it`, async () => {
     const { checked, requests } = await check(
@@ -644,6 +652,8 @@ const ordinary: [string, string?][] = [
   ["Nobody else can call it without a session."],
   ["Nothing is called until the user signs in."],
   ["Nobody with a deleted account signs in."],
+  ["Nobody logs in without a valid password."],
+  ["Nobody reads the log."],
   [
     "It isn\u2019t per person \u2014 everyone behind the proxy shares the five tries. That's because the header is deleted.",
     "everyone behind the proxy shares the five tries",
@@ -784,6 +794,48 @@ test("matching ignores case and a final full stop, and keeps the original", asyn
     assert.equal(checked.claims[0].result, "supported");
   }
 });
+
+test("a cut claim is sent back with the rule the instructions give", async () => {
+  const { requests } = await check(
+    [reply(verdict([claim({ text: PROXY_CLAIM, result: "contradicted" })]))],
+    { answer: "It does not trust every proxy." },
+  );
+  const rule =
+    "Copy the whole sentence exactly, or the whole list with the line that leads into it.";
+  assert.ok(lastError(requests[1]).includes(rule));
+  assert.ok(requests[0].system.includes(rule));
+});
+
+const fill = (part: string) => part.repeat(5000).slice(0, 4980);
+for (const [what, padding] of [
+  ["line breaks", fill("\n")],
+  ["spaces", fill(" ")],
+  ["spaces and line breaks", fill("  \n \n\n   ")],
+  ['"nothing "', fill("nothing ")],
+  ["one long word", fill("x")],
+  ["short words", fill("a ")],
+])
+  for (const result of ["contradicted", "supported"])
+    test(`a long answer of ${what} is quick to check as ${result}`, async () => {
+      const answer = `${padding} It trusts them`;
+      const texts = ["It trusts them", "nothing", "x", "a", `Hi${answer}`];
+      const started = performance.now();
+      await check(
+        [
+          reply(
+            verdict(
+              [...texts, `Hi${answer} and`].map((text) =>
+                claim({ text, result, note: `${padding}.${padding}` }),
+              ),
+              { ...better, text: padding },
+            ),
+          ),
+        ],
+        { answer: `Hi${answer} and` },
+      );
+      const took = performance.now() - started;
+      assert.ok(took < 2000, `took ${Math.round(took)} ms`);
+    });
 
 test("all the reasons for a correction come in one message", async () => {
   const { requests } = await check([

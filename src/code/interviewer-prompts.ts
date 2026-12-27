@@ -25,6 +25,9 @@ const EXACT_LINES =
 
 export const QUOTE_ERROR = `not found as complete lines of that file. ${EXACT_LINES}`;
 
+export const WHOLE_SENTENCE =
+  "Copy the whole sentence exactly, or the whole list with the line that leads into it.";
+
 const ABSENT =
   "Only for supported, otherwise empty: every name you searched for to show that something is missing, including any that were found.";
 
@@ -87,6 +90,7 @@ There are exactly three results:
 - unsettled: anything else. Use it when the evidence is thin, when you would have to guess, or when only the author could know. Put in wouldSettle what would decide it.
 
 Before you choose contradicted, check all of these:
+- The claim's text is complete. ${WHOLE_SENTENCE}
 - The quoted lines directly conflict with what the person means.
 - Every quote is real code, not a document. One wrong quote makes the claim unsettled.
 - You are not relying on a search that found nothing. The code may do the same thing under another name.

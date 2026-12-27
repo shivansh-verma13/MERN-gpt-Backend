@@ -26,7 +26,7 @@ const EXACT_LINES =
 export const QUOTE_ERROR = `not found as complete lines of that file. ${EXACT_LINES}`;
 
 const ABSENT =
-  "Every name you searched for to show that something is missing, including any that were found. Empty when nothing is missing.";
+  "Only for supported, otherwise empty: every name you searched for to show that something is missing, including any that were found.";
 
 const EVIDENCE_RULES = `Rules for quotes:
 - ${EXACT_LINES}
@@ -97,7 +97,7 @@ When a true claim says that something is missing, such as "nothing checks the si
 - Search with search_code for the specific names the code would use, not a sentence. Try each likely name.
 - Open any hits before you decide. A hit may be something else, or it may show that the claim is wrong.
 - Fill in absent. ${ABSENT}
-- Use supported only if every one of those searches found nothing. No quote is needed then. This works only for supported. For the other results, leave absent empty.
+- Use supported only if every one of those searches found nothing. No quote is needed then.
 
 The interviewer's notes are earlier notes and may be wrong. Never rest a result on them alone; rest it on code you have read or been given. Saying something other than the notes is not a mistake.
 For a claim about why something was done, judge the effect the person describes. If the code has that effect, the claim is supported.
@@ -105,7 +105,7 @@ You may use well-known behaviour of a language or library to explain a quoted li
 
 What the person reads:
 - note: one or two short, plain sentences to the person, saying what the code does. Name files, functions and methods exactly as the code does.
-- stronger: a better answer to the question in two to four plain sentences, using only the code you quote with it. Use null if you can't back it with quotes.
+- stronger: a better answer to the question in two to four plain sentences, using only the code you quote with it. Use null if you can't back it with quotes. One wrong quote removes it.
 - Never give a score, a grade or praise.
 
 If your check is sent back, fix what the message names and send every claim again.

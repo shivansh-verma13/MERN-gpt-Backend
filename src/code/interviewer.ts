@@ -72,7 +72,8 @@ function parse<T>(schema: z.ZodType<T>, args: unknown): T {
   return parsed.data;
 }
 
-const LINE_NUMBER = /\blines?[\s#(]*\d|\.\w+:\d|#L\d/i;
+const LINE_NUMBER =
+  /\blines?[\s#(]*\d|\.(?:[cm]?[jt]sx?|vue|svelte|py|rb|go|rs|java|kt|php|cs?|cpp|h|swift|sh|sql|html|css|json|ya?ml|toml|md):\d|#L\d/i;
 
 // Leaves out sentences with line numbers, which only our code can get right.
 const clean = (text: string) =>
@@ -225,30 +226,39 @@ export function prepareQuestions(
   });
 }
 
-// The answer with one kind of blank, quote and dash, and where each character was.
+// Lower case, with one kind of blank, quote and dash, and where each character was.
 function plain(text: string) {
   const starts: number[] = [];
   let out = "";
   for (const { 0: part, index } of text.matchAll(/\s+|\S/g)) {
-    out += part
+    const same = part
       .replace(/\s+/, " ")
       .replace(/[\u2018-\u201b\u2032\u02bc]/, "'")
       .replace(/[\u201c-\u201f\u2033\u00ab\u00bb]/, '"')
-      .replace(/[\u2010-\u2015\u2212]/, "-");
-    starts.push(index);
+      .replace(/[\u2010-\u2015\u2212]/, "-")
+      .toLowerCase();
+    out += same;
+    // A few letters, such as "\u0130", are longer in lower case.
+    for (let i = 0; i < same.length; i++) starts.push(index);
   }
   return { text: out, starts };
 }
 
-const CLAUSE_END = /[.!?;,](?=\s)|[\r\n]|\b(?:but|and|so|because)\b/i;
+// A line break alone may only be wrapping, unless a blank line or a list follows.
+const CLAUSE_END =
+  /[.!?;:,](?=\s)|\s[-\u2010-\u2015\u2212]+(?=\s)|\n\s*\n|\n\s*(?:[*\u2022]|\d+[.)])\s|\b(?:but|and|so|because|since)\b/i;
 const TURNS =
   /\b(?:not|cannot|never|no|without|nothing|nobody|nowhere|none|only|unless|if|except)\b|n['\u2019]t\b|\b(?:do|does|did|is|are|was|were|ca|wo)nt\b/i;
-const CONDITION_NEXT = /^[^\S\r\n]*,?[^\S\r\n]*(?:unless|only|if|except)\b/i;
+const CONDITION_NEXT = /^(?!\s*\n\s*\n)\s*,?\s*(?:unless|only|if|except)\b/i;
+
+// What makes two claims the same: letter case and a final full stop don't count.
+const keyOf = (claim: string) => plain(claim.trim()).text.replace(/\.$/, "");
 
 // The claim as the person wrote it, and whether what it leaves out turns its meaning.
 function findClaim(answer: string, claim: string) {
   const { text: all, starts } = plain(answer);
-  const wanted = plain(claim.trim()).text;
+  const wanted = keyOf(claim);
+  const stopped = claim.trim().endsWith(".");
   let fallback: { text: string; cut: boolean } | null = null;
   for (
     let at = wanted ? all.indexOf(wanted) : -1;
@@ -256,7 +266,8 @@ function findClaim(answer: string, claim: string) {
     at = all.indexOf(wanted, at + 1)
   ) {
     const from = starts[at];
-    const to = starts[at + wanted.length - 1] + 1;
+    const end = starts[at + wanted.length - 1] + 1;
+    const to = stopped && answer[end] === "." ? end + 1 : end;
     const text = answer.slice(from, to);
     const before = answer.slice(0, from);
     const after = answer.slice(to);
@@ -272,7 +283,14 @@ function findClaim(answer: string, claim: string) {
   return fallback;
 }
 
-const SAYS_MISSING = /\b(?:nothing|nowhere|nobody|no[\s-]one|none|never)\b/i;
+// Such as "nothing checks the size": the code lacks something, so a quote can't show it.
+const CODE_DOES =
+  "(?:check|limit|call|block)(?:s|ed|ing)?|(?:validat|handl|us)(?:es?|ed|ing)|verif(?:y|ies|ied|ying)|stop(?:s|ped|ping)?";
+const SAME_CLAUSE = String.raw`(?!(?:but|and|so|because|since|who|without)\b)[^\s,;:!?]*[^\s.,;:!?]\s+`;
+const SAYS_MISSING = new RegExp(
+  String.raw`\b(?:nothing|nobody|nowhere|no[\s-]one)\s+(?:${SAME_CLAUSE}){0,4}(?:${CODE_DOES})\b`,
+  "i",
+);
 const DOCUMENT = /\.(?:mdx?|txt|rst)$/i;
 
 type Read = z.output<typeof checkInput>["claims"][number] & {
@@ -284,8 +302,7 @@ type Read = z.output<typeof checkInput>["claims"][number] & {
 // What the model could still put right about a claim.
 function faults(round: Round, claim: Read): string[] {
   if (claim.result === "unsettled") return [];
-  const { text, result, cut, evidence, wrong } = claim;
-  const absent = filled(claim.absent);
+  const { text, result, cut, evidence, wrong, absent } = claim;
   const unsearched = absent.filter((name) => {
     const same = matcher(name, true);
     return !round.ledger.searches.some((search) => same.test(search.text));
@@ -317,7 +334,7 @@ const unsettled = (text: string, note: string, wouldSettle: string): Claim => ({
 });
 
 function judge(round: Round, claim: Read): Claim {
-  const { text, result, cut, evidence, wrong } = claim;
+  const { text, result, cut, evidence, wrong, absent } = claim;
   if (result === "unsettled")
     return {
       text,
@@ -334,7 +351,6 @@ function judge(round: Round, claim: Read): Claim {
       "The whole statement, checked against the code.",
     );
 
-  const absent = filled(claim.absent);
   if (
     (result === "supported" && SAYS_MISSING.test(text) && !absent.length) ||
     !absent.every((name) => provedAbsent(round.snapshot, round.ledger, name))
@@ -375,7 +391,7 @@ function judge(round: Round, claim: Read): Claim {
 function merge(claims: Claim[]): Claim[] {
   const merged = new Map<string, Claim>();
   for (const claim of claims) {
-    const key = plain(claim.text).text;
+    const key = keyOf(claim.text);
     const first = merged.get(key);
     if (!first) merged.set(key, claim);
     else if (first.result !== claim.result)
@@ -388,7 +404,35 @@ function merge(claims: Claim[]): Claim[] {
         ),
       );
   }
-  return [...merged.values()].slice(0, MAX_CLAIMS);
+  return [...merged.values()];
+}
+
+// Those of the first check that the correction says nothing about.
+const leftOut = (first: Claim[], second: Claim[]) =>
+  first.filter((claim) => {
+    const key = keyOf(claim.text);
+    return !second.some(({ text }) => {
+      const other = keyOf(text);
+      return other.includes(key) || key.includes(other);
+    });
+  });
+
+const WEIGHT = { contradicted: 0, supported: 1, unsettled: 2 };
+
+function finish(answer: string, { claims, stronger }: CheckedAnswer) {
+  if (!claims.length)
+    claims = [
+      unsettled(
+        answer.trim(),
+        "We could not pick out a statement here to check against the code.",
+        "A statement about what the code does and where it does it.",
+      ),
+    ];
+  if (claims.length > MAX_CLAIMS)
+    claims = [...claims]
+      .sort((a, b) => WEIGHT[a.result] - WEIGHT[b.result])
+      .slice(0, MAX_CLAIMS);
+  return { claims, stronger };
 }
 
 export async function checkAnswer(
@@ -416,26 +460,28 @@ export async function checkAnswer(
         );
         continue;
       }
-      const each = { ...claim, ...place, ...find(round, claim.quotes) };
+      const each = {
+        ...claim,
+        ...place,
+        ...find(round, claim.quotes),
+        // Only a supported claim may rest on something missing.
+        absent: claim.result === "supported" ? filled(claim.absent) : [],
+      };
       reasons.push(...faults(round, each));
       read.push(each);
     }
 
     const better = stronger && {
       text: clean(stronger.text),
-      evidence: find(round, stronger.quotes).evidence,
+      ...find(round, stronger.quotes),
     };
+    const claimed = merge(read.map((claim) => judge(round, claim)));
     const check: CheckedAnswer = {
-      claims: read.length
-        ? merge(read.map((claim) => judge(round, claim)))
-        : [
-            unsettled(
-              answer.trim(),
-              "We could not pick out a statement here to check against the code.",
-              "A statement about what the code does and where it does it.",
-            ),
-          ],
-      stronger: better?.text && better.evidence.length ? better : null,
+      claims: [...leftOut(kept.check?.claims ?? [], claimed), ...claimed],
+      stronger:
+        better?.text && better.evidence.length && !better.wrong.length
+          ? { text: better.text, evidence: better.evidence }
+          : (kept.check?.stronger ?? null),
     };
     if (!reasons.length || budget.used >= last) return check;
     kept.check = check;
@@ -448,7 +494,7 @@ export async function checkAnswer(
   }
 
   try {
-    return await runAgent({
+    const check = await runAgent({
       model,
       budget,
       maxRequests: CHECK_REQUESTS,
@@ -481,11 +527,13 @@ export async function checkAnswer(
       accept,
       signal,
     });
+    return finish(answer, check);
   } catch (error) {
     const ours =
       error instanceof AgentError &&
       (error.cause === undefined || error.cause instanceof Rejected);
-    if (kept.check && ours && !signal.aborted) return kept.check;
+    if (kept.check && ours && !signal.aborted)
+      return finish(answer, kept.check);
     throw error;
   }
 }

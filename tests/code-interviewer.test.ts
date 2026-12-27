@@ -516,6 +516,8 @@ test("blank notes and line numbers are replaced", async () => {
     await note({ note: "In edge.ts:12 it goes. `app.use` runs it. Line 4!" }),
     "`app.use` runs it.",
   );
+  const address = "It listens on 127.0.0.1:3000.";
+  assert.equal(await note({ note: address }), address);
 });
 
 test("a claim matches despite its quotes, dashes and spaces", async () => {
@@ -549,6 +551,14 @@ const fragments: [string, string, boolean][] = [
   ["It never waits but it trusts them.", "it trusts them", false],
   ["It trusts the proxy. If not, it stops.", "It trusts the proxy.", false],
   ["It does not trust it. We trust it", "trust it", false],
+  ["It does not\ntrust every proxy.", "trust every proxy.", true],
+  ["It trusts the proxy\nunless it is off", "It trusts the proxy", true],
+  ["It is not slow\n\nIt trusts the proxy", "It trusts the proxy", false],
+  ["It is not slow\n- It trusts the proxy", "It trusts the proxy", false],
+  ["It is not slow\n2. It trusts the proxy", "It trusts the proxy", false],
+  ["It trusts the proxy\n\nIf not, it stops", "It trusts the proxy", false],
+  ["It is not hard: it trusts them", "it trusts them", false],
+  ["It does not self-trust proxies", "trust proxies", true],
 ];
 for (const [answer, text, cut] of fragments)
   test(`"${text}" from "${answer}" is ${cut ? "cut short" : "whole"}`, async () => {
@@ -561,9 +571,13 @@ for (const [answer, text, cut] of fragments)
     assert.equal(requests.length, cut ? 2 : 1);
   });
 
-for (const word of ["Nothing", "nowhere", "nobody", "no one", "none", "never"])
-  test(`"${word}" needs a search to support it`, async () => {
-    const text = `It is ${word} here`;
+for (const text of [
+  "Nothing checks the size.",
+  "Nobody ever validates the file",
+  "No one in this code verifies it",
+  "Nowhere is the size limited",
+])
+  test(`"${text}" needs a search to support it`, async () => {
     const { checked, requests } = await check(
       [reply(verdict([claim({ text })]))],
       { answer: text },
@@ -572,6 +586,153 @@ for (const word of ["Nothing", "nowhere", "nobody", "no one", "none", "never"])
     assert.equal(requests.length, 2);
     assert.match(lastError(requests[1]), /absent/);
   });
+
+const ordinary: [string, string?][] = [
+  ["The cookie uses sameSite none, so it is sent across sites."],
+  ["The password is never stored as typed."],
+  ["Nobody with an expired session gets in."],
+  ["An expired session never gets past the check, it returns 401."],
+  ["Nobody gets in because verify checks the token."],
+  [
+    "It isn\u2019t per person \u2014 everyone behind the proxy shares the five tries. That's because the header is deleted.",
+    "everyone behind the proxy shares the five tries",
+  ],
+  [
+    "The limiter can't tell people apart since the edge function deletes the header.",
+    "the edge function deletes the header",
+  ],
+  [
+    "I think files over the cap get rejected, because file.size is compared first.",
+    "Files over the cap get rejected.",
+  ],
+];
+for (const [answer, text = answer] of ordinary)
+  test(`a correct claim stays supported: ${text}`, async () => {
+    const { checked, requests } = await check(
+      [reply(verdict([claim({ text })]))],
+      { answer },
+    );
+    assert.equal(checked.claims.length, 1);
+    assert.equal(checked.claims[0].result, "supported");
+    assert.ok(answer.includes(checked.claims[0].text));
+    assert.equal(requests.length, 1);
+  });
+
+test("contradicted ignores absent", async () => {
+  for (const absent of [["size"], ["never searched"]]) {
+    const { checked, requests } = await check(
+      [
+        reply(
+          verdict([
+            claim({
+              text: "Nothing checks the size.",
+              result: "contradicted",
+              absent,
+            }),
+          ]),
+        ),
+      ],
+      { answer: "Nothing checks the size." },
+    );
+    assert.equal(requests.length, 1);
+    assert.equal(checked.claims[0].result, "contradicted");
+    assert.equal(checked.claims[0].note, "The address is removed.");
+  }
+});
+
+const results = ({ claims }: CheckedAnswer) =>
+  claims.map(({ text, result }) => [text, result]);
+const better = { text: "Say this.", quotes: [dropped] };
+
+test("a correction keeps the claims and stronger answer it leaves out", async () => {
+  const { checked } = await check([
+    reply(
+      verdict(
+        [
+          claim({ result: "contradicted" }),
+          claim({ text: REDIS, quotes: [madeUp] }),
+        ],
+        better,
+      ),
+    ),
+    reply(verdict([claim({ text: REDIS, quotes: [real] })])),
+  ]);
+  // "Nothing uses" still needs its search, so only the first is settled.
+  assert.deepEqual(results(checked), [
+    [SHARES, "contradicted"],
+    [REDIS, "unsettled"],
+  ]);
+  assert.equal(overall(checked), "contradicted");
+  assert.equal(checked.stronger?.text, "Say this.");
+});
+
+test("a corrected whole statement replaces its fragment", async () => {
+  const answer = "It does not trust every proxy.";
+  const { checked } = await check(
+    [
+      reply(verdict([claim({ text: "trust every proxy" })])),
+      reply(verdict([claim({ text: answer })])),
+    ],
+    { answer },
+  );
+  assert.deepEqual(results(checked), [[answer, "supported"]]);
+});
+
+test("the placeholder never sits beside real claims", async () => {
+  const none = reply(verdict([claim({ text: "Not there." })]));
+  const some = reply(verdict([claim(), claim({ text: "Not there." })]));
+  const one = reply(verdict([claim()]));
+  for (const replies of [
+    [none, one],
+    [some, none],
+  ])
+    assert.deepEqual(results((await check(replies)).checked), [
+      [SHARES, "supported"],
+    ]);
+});
+
+test("past the cap, contradicted then supported claims are kept", async () => {
+  const words = ["a1", "b2", "c3", "d4", "e5", "f6"];
+  const { checked } = await check(
+    [
+      reply(
+        verdict([
+          ...words.map((text, i) =>
+            claim({ text, result: i < 2 ? "unsettled" : "supported" }),
+          ),
+          claim({ text: "g7", result: "contradicted" }),
+          claim({ text: "h8", quotes: [madeUp] }),
+        ]),
+      ),
+      reply(verdict([claim({ text: "h8" })])),
+    ],
+    { answer: [...words, "g7", "h8"].join(", ") },
+  );
+  assert.deepEqual(
+    results(checked)
+      .map(([text]) => text)
+      .sort(),
+    ["c3", "d4", "e5", "f6", "g7", "h8"],
+  );
+});
+
+test("matching ignores case and a final full stop, and keeps the original", async () => {
+  for (const [answer, text, stored] of [
+    [
+      "In \u0130zmir, THE Header is gone, I think.",
+      "The header is gone.",
+      "THE Header is gone",
+    ],
+    ["The header is gone. Yes.", "the header is gone.", "The header is gone."],
+    ["The header is gone. Yes.", "the header is gone", "The header is gone"],
+  ]) {
+    const { checked } = await check([reply(verdict([claim({ text })]))], {
+      answer,
+    });
+    assert.equal(checked.claims[0].text, stored);
+    assert.equal(checked.claims[0].result, "supported");
+  }
+});
 
 test("all the reasons for a correction come in one message", async () => {
   const { requests } = await check([
@@ -738,18 +899,17 @@ for (const [what, calls, extra, repo] of unproved)
     assertUnsettled(checked, "no Redis");
   });
 
-test("a stronger answer keeps only real quotes, or becomes null", async () => {
+test("a stronger answer needs every quote to be real", async () => {
   const { checked } = await check([
-    reply(
-      verdict([claim()], { text: " Say this. ", quotes: [madeUp, dropped] }),
-    ),
+    reply(verdict([claim()], { text: " Say this. ", quotes: [dropped] })),
   ]);
   assert.deepEqual(checked.stronger, {
     text: "Say this.",
     evidence: [{ path: "src/edge.ts", from: 1, to: 1, quote: DROP }],
   });
   for (const stronger of [
-    { text: "Say this.", quotes: [madeUp] },
+    { text: "Say this.", quotes: [madeUp, dropped] },
+    { text: "Say this.", quotes: [] },
     { text: " ", quotes: [dropped] },
   ]) {
     const { checked } = await check([reply(verdict([claim()], stronger))]);

@@ -13,4 +13,4 @@
 
 ## Checkpoint
 
-Implementation is runnable; discovery need not be repeated. Read README and docs/VERIFICATION.md, DEPLOYMENT.md, PROJECT_PRIORITY.md. Select a new host and database, configure secrets, run matched builds/migration, and verify the entire hosted journey. Keep live AI evaluation separate from deterministic demo checks; preserve existing production.
+Implementation is runnable; discovery need not be repeated. Read README and docs/VERIFICATION.md and DEPLOYMENT.md. Select a new host and database, configure secrets, run matched builds/migration, and verify the entire hosted journey. Keep live AI evaluation separate from deterministic demo checks; preserve existing production.

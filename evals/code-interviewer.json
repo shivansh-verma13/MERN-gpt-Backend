@@ -26,8 +26,8 @@
             "quote": "    if (++b.count > (isAuth ? 10 : 100)) {"
           }
         ],
-        "correct": "Requests from different people count together. The limiter goes by `req.ip`, and `createProxy` only passes on six named headers, so the visitor's address never reaches the API and it can't tell them apart.",
-        "wrong": "Each person's requests count on their own. The limiter goes by `req.ip`, and `createProxy` passes on all of the visitor's headers, so their own address reaches the API and it can tell them apart."
+        "correct": "Requests from different people count together. The limiter goes by `req.ip`. `createProxy` only passes on six named headers and the visitor's address isn't one of them, so the limiter can't tell them apart.",
+        "wrong": "Each person's requests count on their own. The limiter goes by `req.ip`. `createProxy` passes on all of the visitor's headers and their own address is one of them, so the limiter can tell them apart."
       },
       {
         "topic": "errors",

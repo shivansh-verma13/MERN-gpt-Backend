@@ -262,6 +262,10 @@ test("the command is read strictly, with no limit left out", () => {
     mode: "run",
     maxRequests: 25,
   });
+  assert.deepEqual(readCommand(["--max-requests", "3"]), {
+    mode: "run",
+    maxRequests: 3,
+  });
   for (const args of [["--score"], ["--max-requests", "25", "--score"]])
     assert.deepEqual(readCommand(args), { mode: "score" });
   assert.deepEqual(readCommand(["--check-cases"]), { mode: "check-cases" });
@@ -344,7 +348,7 @@ for (const max of [3, 5, 6, 8, 9, 12, 17, 40])
     const dir = await folder(t);
     const { sent } = await run(dir, () => useless, max);
     assert.ok(sent <= max, `sent ${sent}`);
-    const saved = [...(await readResults(dir, cases)).values()];
+    const saved = [...(await readResults(dir, cases, "fake")).values()];
     // Nothing is started that can't be finished, so no request is lost.
     assert.equal(
       saved.reduce((sum, { requests }) => sum + requests, 0),
@@ -352,7 +356,7 @@ for (const max of [3, 5, 6, 8, 9, 12, 17, 40])
     );
     for (const { kind, requests, failed } of saved) {
       assert.equal(requests, kind === "prepare" ? 6 : 3);
-      assert.equal(failed, "invalid_output");
+      assert.equal(failed, "no usable reply in the requests it had");
     }
   });
 
@@ -367,7 +371,7 @@ test("a full run saves 25 units, and the next one asks nothing", async (t) => {
   const again = await run(dir, good);
   assert.equal(again.sent, 0);
   assert.equal(again.finished, true);
-  const saved = await readResults(dir, cases);
+  const saved = await readResults(dir, cases, "fake");
   assert.equal(saved.size, 25);
   const unit = saved.get("answer-one-1-correct")!;
   assert.equal(unit.kind, "answer");
@@ -417,7 +421,7 @@ for (const code of ["quota", "unavailable", "budget"] as const)
     assert.match(stopped.printed, new RegExp(`\\(${code}\\)`));
     assert.match(stopped.printed, /same command/i);
     assert.equal(stopped.printed.includes(SECRET), false);
-    assert.equal((await readResults(dir, cases)).size, 7);
+    assert.equal((await readResults(dir, cases, "fake")).size, 7);
     const rest = await run(dir, good);
     assert.equal(rest.sent, 18);
     assert.equal(rest.finished, true);
@@ -431,7 +435,7 @@ test("a check cut off by the quota is not saved as a result", async (t) => {
     if (sent === 6) return reply(verdict(answerIn(request), "supported", "x"));
     throw new AgentError("quota", "Used up.");
   });
-  assert.equal((await readResults(dir, cases)).size, 5);
+  assert.equal((await readResults(dir, cases, "fake")).size, 5);
 });
 
 test("an unusable reply is a finished, failed unit", async (t) => {
@@ -442,8 +446,136 @@ test("an unusable reply is a finished, failed unit", async (t) => {
   assert.equal(first.sent, 5 + 20 * 3);
   assert.equal(first.finished, true);
   assert.equal((await run(dir, good)).sent, 0);
-  const saved = await readResults(dir, cases);
-  assert.equal(saved.get("answer-two-2-wrong")!.failed, "invalid_output");
+  const saved = await readResults(dir, cases, "fake");
+  assert.equal(
+    saved.get("answer-two-2-wrong")!.failed,
+    "no usable reply in the requests it had",
+  );
+});
+
+test("the questions that were kept are saved, and only the missing one is lost", async (t) => {
+  const dir = await folder(t);
+  const { questions } = questionsCall.args;
+  const short = {
+    ...questionsCall,
+    args: { questions: questions.slice(0, 2) },
+  };
+  let first = true;
+  await run(dir, (request, sent) => {
+    if (sent > 6 || !preparing(request)) return good(request);
+    const opening = { name: "read_file", args: { path: "src/app.ts" } };
+    const calls = first ? [opening, short] : [short];
+    first = false;
+    return reply(...calls);
+  });
+  const units = await readResults(dir, cases, "fake");
+  const unit = units.get("prepare-one")!;
+  assert.ok(unit.kind === "prepare");
+  assert.equal(unit.failed, "too few valid questions");
+  assert.deepEqual(
+    unit.questions.map(({ id, basis }) => [id, basis[0].matched]),
+    [
+      ["q1", true],
+      ["q2", true],
+    ],
+  );
+  const text = await readFile(marksPath(dir), "utf8");
+  assert.match(text, /^### one q2$/m);
+  assert.doesNotMatch(text, /^### one q3$/m);
+  const scored = score(cases, units, readMarks(mark(text, "yes"), units));
+  assert.equal(scored.status, "PASS");
+  assert.match(scoreText(scored), /14 of 15/);
+  assert.match(scoreText(scored), /one: 1 question/);
+});
+
+test("a refusal by the safety check is saved as one", async (t) => {
+  const dir = await folder(t);
+  await run(dir, () => {
+    throw new AgentError("invalid_output", SECRET);
+  });
+  const saved = await readResults(dir, cases, "fake");
+  assert.equal(saved.size, 25);
+  for (const { failed } of saved.values())
+    assert.equal(failed, "refused by Google's safety check");
+});
+
+test("a fault in our own code stops the run and is not saved", async (t) => {
+  class OwnFault extends Error {}
+  // Reading these arguments fails inside our code, as a bug there would.
+  const broken = {
+    get questions() {
+      throw new OwnFault(SECRET);
+    },
+    get claims() {
+      throw new OwnFault(SECRET);
+    },
+  };
+  for (const name of ["submit_questions", "submit_check"]) {
+    const dir = await folder(t);
+    const result = await run(dir, (request) =>
+      request.tools.some((tool) => tool.name === name)
+        ? reply({ name, args: broken })
+        : good(request),
+    );
+    assert.equal(result.finished, false);
+    assert.match(result.printed, /Our own code failed \(OwnFault\)/);
+    assert.equal(result.printed.includes(SECRET), false);
+    assert.equal(
+      (await readResults(dir, cases, "fake")).size,
+      name === "submit_questions" ? 0 : 5,
+    );
+  }
+});
+
+test("a claim that rests on a proved absence can be saved and read", async (t) => {
+  const dir = await folder(t);
+  await run(dir, (request) => {
+    if (preparing(request)) return good(request);
+    const answer = answerIn(request);
+    return reply(
+      { name: "search_code", args: { text: "redis" } },
+      {
+        name: "submit_check",
+        args: {
+          claims: [
+            {
+              text: answer,
+              result: "supported",
+              quotes: [],
+              absent: ["redis"],
+              note: "",
+            },
+          ],
+          stronger: null,
+        },
+      },
+    );
+  });
+  const unit = (await readResults(dir, cases, "fake")).get(
+    "answer-one-1-correct",
+  )!;
+  assert.ok(unit.kind === "answer");
+  assert.equal(unit.claims[0].result, "supported");
+  assert.deepEqual(unit.claims[0].evidence, []);
+});
+
+test("a run too small for the next unit says so and does what fits", async (t) => {
+  const dir = await folder(t);
+  const first = await run(dir, good, 3);
+  assert.equal(first.sent, 1);
+  assert.match(first.printed, /prepare-one.*6.*3/);
+  assert.match(first.printed, /answer-one-1-wrong.*3.*2/);
+  assert.match(first.printed, /same command/i);
+  assert.deepEqual(
+    [...(await readResults(dir, cases, "fake")).keys()],
+    ["answer-one-1-correct"],
+  );
+  let last = first;
+  for (let i = 0; i < 19; i++) last = await run(dir, good, 3);
+  assert.equal((await readResults(dir, cases, "fake")).size, 20);
+  // Only preparing is left now, which 3 requests can never do.
+  assert.match(last.printed, /--max-requests 6 or more/);
+  assert.doesNotMatch(last.printed, /same command/i);
 });
 
 test("a GitHub problem or a wrong commit stops the run before any request", async (t) => {
@@ -472,7 +604,7 @@ test("a GitHub problem or a wrong commit stops the run before any request", asyn
     assert.match(result.printed, words);
     assert.equal(result.printed.includes(SECRET), false);
   }
-  assert.equal((await readResults(dir, cases)).size, 0);
+  assert.equal((await readResults(dir, cases, "fake")).size, 0);
 });
 
 test("a saved result that can't be read is named, not skipped", async (t) => {
@@ -482,8 +614,51 @@ test("a saved result that can't be read is named, not skipped", async (t) => {
   for (const text of ["{", "{}", await readFile(join(dir, "prepare-two.json"))])
     await assert.rejects(async () => {
       await writeFile(join(dir, name), text);
-      await readResults(dir, cases);
-    }, /prepare-one\.json/);
+      await readResults(dir, cases, "fake");
+    }, /prepare-one\.json.*questions\.txt/);
+});
+
+test("saved results that could not have come from the run are refused", async (t) => {
+  const dir = await folder(t);
+  await run(dir, good);
+  type Saved = {
+    model: string;
+    claims: { result: string; evidence: unknown[]; note: string }[];
+    questions: { id: string }[];
+  };
+  const refused = async (
+    id: string,
+    words: RegExp,
+    change: (unit: Saved) => void,
+  ) => {
+    const path = join(dir, `${id}.json`);
+    const text = await readFile(path, "utf8");
+    const unit = JSON.parse(text);
+    change(unit);
+    await writeFile(path, JSON.stringify(unit));
+    await assert.rejects(readResults(dir, cases, "fake"), (error) => {
+      assert.match(explain(error), words);
+      assert.ok(explain(error).includes(`${id}.json`));
+      return true;
+    });
+    await writeFile(path, text);
+  };
+  await refused("answer-one-1-wrong", /contradicted.*no evidence/, (unit) => {
+    unit.claims[0].evidence = [];
+  });
+  await refused("answer-one-1-correct", /supported.*no evidence/, (unit) => {
+    unit.claims[0].evidence = [];
+  });
+  await refused("answer-one-1-correct", /another model/, (unit) => {
+    unit.model = "other";
+  });
+  for (const change of [
+    (unit: Saved) => (unit.questions[2].id = "q4"),
+    (unit: Saved) => (unit.questions[1].id = "q1"),
+    (unit: Saved) => unit.questions.reverse(),
+  ])
+    await refused("prepare-one", /q1 to q3/, change);
+  assert.equal((await readResults(dir, cases, "fake")).size, 25);
 });
 
 test("an error is explained by its code, never by what it holds", () => {
@@ -518,16 +693,33 @@ test("the questions are written once for a person to mark", async (t) => {
   assert.equal(await readFile(marksPath(dir), "utf8"), marked);
   assert.equal((await stat(marksPath(dir))).mtimeMs, mtimeMs);
 
-  const units = await readResults(dir, cases);
+  const units = await readResults(dir, cases, "fake");
   const marks = readMarks(marked, units);
   assert.equal(marks.size, 15);
   assert.deepEqual(marks.get("one q1"), { good: true, note: "a fair one" });
 });
 
+test("a half-written questions file is never left as the real one", async (t) => {
+  const dir = await folder(t);
+  // What a run that was cut off while writing leaves behind.
+  await writeFile(`${marksPath(dir)}.tmp`, "### one q1");
+  await run(dir, good);
+  const units = await readResults(dir, cases, "fake");
+  assert.equal(
+    readMarks(await readFile(marksPath(dir), "utf8"), units).size,
+    15,
+  );
+  const names = await readdir(dir);
+  assert.deepEqual(
+    names.filter((name) => name.endsWith(".tmp")),
+    [],
+  );
+});
+
 test("only a clear mark on every question counts", async (t) => {
   const dir = await folder(t);
   await run(dir, good);
-  const units = await readResults(dir, cases);
+  const units = await readResults(dir, cases, "fake");
   const blank = await readFile(marksPath(dir), "utf8");
   // "Mark: yes" inside a question or a fact is not a mark.
   assert.equal(
@@ -582,7 +774,7 @@ function results({
       units.set(ref.id, {
         ...base,
         kind: "prepare",
-        failed: failed ? "invalid_output" : null,
+        failed: failed ? "too few valid questions" : null,
         questions: failed
           ? []
           : [1, 2, 3].map((n) => ({
@@ -604,7 +796,7 @@ function results({
     units.set(ref.id, {
       ...base,
       kind: "answer",
-      failed: failed ? "invalid_output" : null,
+      failed: failed ? "no usable reply in the requests it had" : null,
       claims: failed
         ? []
         : [
@@ -707,7 +899,7 @@ test("the score lists every answer that came out wrong", () => {
     wrong: ["supported"],
   });
   const text = scoreText(score(cases, units, marks(units, 1)));
-  assert.match(text, /12|14 of 15/);
+  assert.match(text, /14 of 15/);
   assert.match(text, /one, question 1, correct answer: contradicted/);
   assert.match(text, /one, question 2, correct answer: no usable result/);
   assert.match(text, /one, question 1, wrong answer: supported/);

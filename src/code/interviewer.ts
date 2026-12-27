@@ -58,7 +58,14 @@ const FIRST_SEARCHES = [
 ];
 
 // What we refuse and send back, as opposed to a fault in our own code.
-class Rejected extends Error {}
+export class Rejected extends Error {
+  constructor(
+    message: string,
+    public kept: CodeQuestion[] = [],
+  ) {
+    super(message);
+  }
+}
 
 const problem = (error: z.ZodError) => {
   const [issue] = error.issues;
@@ -66,10 +73,17 @@ const problem = (error: z.ZodError) => {
   return `check ${where}: ${issue.message.slice(0, 100)}`;
 };
 
-function parse<T>(schema: z.ZodType<T>, args: unknown): T {
+function parse<T>(
+  schema: z.ZodType<T>,
+  args: unknown,
+  kept?: CodeQuestion[],
+): T {
   const parsed = schema.safeParse(args);
   if (!parsed.success)
-    throw new Rejected(`That could not be read; ${problem(parsed.error)}.`);
+    throw new Rejected(
+      `That could not be read; ${problem(parsed.error)}.`,
+      kept,
+    );
   return parsed.data;
 }
 
@@ -203,6 +217,7 @@ export function prepareQuestions(
       const { questions } = parse(
         z.object({ questions: z.array(z.unknown()) }),
         args,
+        kept,
       );
       const dropped: string[] = [];
       for (const [index, item] of questions.entries()) {
@@ -215,11 +230,12 @@ export function prepareQuestions(
         }
         if (kept.length === QUESTIONS) return kept;
       }
-      throw new Error(
+      throw new Rejected(
         [
           `${kept.length} of ${QUESTIONS} questions kept. Send at least ${QUESTIONS - kept.length} more, and don't repeat the kept ones.`,
           ...dropped,
         ].join("\n"),
+        kept,
       );
     },
     onStep,

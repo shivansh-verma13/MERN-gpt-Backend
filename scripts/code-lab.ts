@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { link, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { z } from "zod";
@@ -13,6 +13,7 @@ import {
   checkAnswer,
   overall,
   prepareQuestions,
+  Rejected,
   startRound,
   type CheckedAnswer,
   type CodeQuestion,
@@ -45,9 +46,19 @@ const AGENT_ERRORS: Record<AgentError["code"], string> = {
   invalid_output: "The AI did not give a usable reply",
 };
 
+// runAgent also ends with invalid_output when what reads a reply has a bug.
+const isExpected = ({ code, cause }: AgentError) =>
+  code !== "invalid_output" || cause === undefined || cause instanceof Rejected;
+
+// The name of an error's class is ours or the language's, unlike its message.
+const ownFault = (error: unknown) =>
+  `Our own code failed (${error instanceof Error ? error.constructor.name : "not an error"}).`;
+
 // Never the error itself: what it holds can include code, answers or a key.
 export function explain(error: unknown): string {
   if (error instanceof LabError) return error.message;
+  if (error instanceof AgentError && !isExpected(error))
+    return ownFault(error.cause);
   if (error instanceof AgentError)
     return `${AGENT_ERRORS[error.code]} (${error.code}).`;
   if (error instanceof RepoError)
@@ -57,7 +68,7 @@ export function explain(error: unknown): string {
   const code = (error as { code?: unknown } | null)?.code;
   return typeof code === "string" && /^E[A-Z]{2,20}$/.test(code)
     ? `A file could not be read or saved (${code}).`
-    : "Something went wrong in our own code.";
+    : ownFault(error);
 }
 
 // Control and direction characters from a repo could change what a terminal shows.
@@ -197,7 +208,7 @@ const USAGE = `Use one of:
   npm run accuracy -- --max-requests 25   check with real AI, sending at most 25 requests
   npm run accuracy -- --score             show the score so far, without AI
   npm run accuracy -- --check-cases       check the prepared quotes, without AI
-The limit has to be a whole number from ${MOST_REQUESTS.prepare} to ${MAX_RUN}.`;
+The limit has to be a whole number from ${MOST_REQUESTS.answer} to ${MAX_RUN}.`;
 
 export function readCommand(
   args: string[],
@@ -226,7 +237,7 @@ export function readCommand(
   if (given === undefined)
     throw new LabError(`Say how many AI requests may be sent.\n${USAGE}`);
   const maxRequests = /^\d{1,6}$/.test(given) ? Number(given) : 0;
-  if (maxRequests < MOST_REQUESTS.prepare || maxRequests > MAX_RUN)
+  if (maxRequests < MOST_REQUESTS.answer || maxRequests > MAX_RUN)
     throw new LabError(`--max-requests can't be used as given.\n${USAGE}`);
   return { mode: "run", maxRequests };
 }
@@ -251,11 +262,13 @@ export function fingerprint(
 
 // Counts every request before it is sent. `failure` remembers why requests can't
 // go on, as checkAnswer hides that when it still has a first check to give.
+// `refused` says that the model itself ended the work, which only a safety check does.
 export function limitModel(model: AgentModel, max: number, clock: Clock) {
   let last: number | undefined;
   const limited = {
     used: 0,
     failure: undefined as { error: unknown } | undefined,
+    refused: false,
     model: (async (request) => {
       try {
         if (limited.used >= max)
@@ -271,8 +284,9 @@ export function limitModel(model: AgentModel, max: number, clock: Clock) {
           last = clock.now();
         }
       } catch (error) {
-        if (!(error instanceof AgentError && error.code === "invalid_output"))
-          limited.failure = { error };
+        if (error instanceof AgentError && error.code === "invalid_output")
+          limited.refused = true;
+        else limited.failure = { error };
         throw error;
       }
     }) as AgentModel,
@@ -313,6 +327,15 @@ export function listUnits(cases: Case[]): UnitRef[] {
   ];
 }
 
+const FAILED = {
+  refused: "refused by Google's safety check",
+  noReply: "no usable reply in the requests it had",
+  tooFew: "too few valid questions",
+} as const;
+
+// As interviewer.ts words it when searches prove that something is not there.
+const PROVED_ABSENT = /We searched all the code for ".+" and found nothing\.$/s;
+
 const evidenceSchema = z.object({
   path: z.string(),
   from: z.number().int(),
@@ -324,7 +347,7 @@ const unitBase = {
   id: z.string(),
   model: z.string(),
   requests: z.number().int().positive(),
-  failed: z.literal("invalid_output").nullable(),
+  failed: z.enum(Object.values(FAILED)).nullable(),
 };
 const unitSchema = z
   .discriminatedUnion("kind", [
@@ -361,12 +384,30 @@ const unitSchema = z
         .nullable(),
     }),
   ])
-  // Something that failed has nothing to show, and anything else has.
-  .refine(
-    (unit) =>
-      (unit.failed !== null) ===
-      !(unit.kind === "prepare" ? unit.questions : unit.claims).length,
-  );
+  // What our own code can never have saved.
+  .superRefine((unit, context) => {
+    const refuse = (message: string) =>
+      context.addIssue({ code: "custom", message });
+    if (unit.kind === "prepare") {
+      if (unit.questions.some(({ id }, index) => id !== `q${index + 1}`))
+        refuse("its questions are not q1 to q3 in order");
+      if ((unit.failed !== null) !== unit.questions.length < QUESTIONS)
+        refuse("its questions don't fit whether it failed");
+      return;
+    }
+    if ((unit.failed !== null) !== !unit.claims.length)
+      refuse("its claims don't fit whether it failed");
+    for (const { result, evidence, note } of unit.claims) {
+      if (result === "contradicted" && !evidence.length)
+        refuse("a contradicted claim has no evidence");
+      if (
+        result === "supported" &&
+        !evidence.length &&
+        !PROVED_ABSENT.test(note)
+      )
+        refuse("a supported claim has no evidence and no proved absence");
+    }
+  });
 export type Unit = z.infer<typeof unitSchema>;
 
 const isMissing = (error: unknown) =>
@@ -381,22 +422,46 @@ async function readIfThere(path: string) {
   }
 }
 
-export async function readResults(dir: string, cases: Case[]) {
+// The unit in a saved text, or what is wrong with it.
+function readUnit(saved: string, ref: UnitRef, modelName: string) {
+  let data: unknown;
+  try {
+    data = JSON.parse(saved);
+  } catch {
+    return "it is not valid JSON";
+  }
+  const { data: unit, error } = unitSchema.safeParse(data);
+  if (error) {
+    const [{ path, message, code }] = error.issues;
+    return code === "custom"
+      ? message
+      : `it is wrong at ${path.join(".") || "the top"}`;
+  }
+  if (unit.id !== ref.id || unit.kind !== ref.kind)
+    return "it is the result of other work";
+  return unit.model === modelName ? unit : "it was made with another model";
+}
+
+export async function readResults(
+  dir: string,
+  cases: Case[],
+  modelName: string,
+) {
   const units = new Map<string, Unit>();
-  for (const { id, kind } of listUnits(cases)) {
-    const saved = await readIfThere(join(dir, `${id}.json`));
+  for (const ref of listUnits(cases)) {
+    const path = join(dir, `${ref.id}.json`);
+    const saved = await readIfThere(path);
     if (saved === null) continue;
-    let unit: Unit | undefined;
-    try {
-      unit = unitSchema.safeParse(JSON.parse(saved)).data;
-    } catch {
-      // Reported below, with the name of the file.
-    }
-    if (!unit || unit.id !== id || unit.kind !== kind)
+    const unit = readUnit(saved, ref, modelName);
+    if (typeof unit === "string")
       throw new LabError(
-        `The saved result ${join(dir, `${id}.json`)} can't be read. Delete that file to do its work again.`,
+        `The saved result ${path} can't be used: ${unit}. Delete that file to do its work again.${
+          ref.kind === "prepare"
+            ? ` If ${MARKS_FILE} is there too, rename it: its marks for this repo belong to the old questions. A new one is then written, and you can copy your marks for the other repos into it.`
+            : ""
+        }`,
       );
-    units.set(id, unit);
+    units.set(ref.id, unit);
   }
   return units;
 }
@@ -466,10 +531,13 @@ async function writeQuestions(
   if (cases.some(({ repo }) => !units.has(`prepare-${repoName(repo)}`))) return;
   const path = join(dir, MARKS_FILE);
   try {
-    // "wx" refuses to touch a file that is there, so marks are never lost.
-    await writeFile(path, questionsText(units), { flag: "wx" });
+    // A link appears all at once, and never replaces a file with marks in it.
+    await writeFile(`${path}.tmp`, questionsText(units));
+    await link(`${path}.tmp`, path);
   } catch (error) {
     if ((error as { code?: unknown }).code !== "EEXIST") throw error;
+  } finally {
+    await rm(`${path}.tmp`, { force: true });
   }
   print(`The questions to mark are in ${path}`);
 }
@@ -555,6 +623,7 @@ async function runUnit(
   modelName: string,
 ): Promise<Unit> {
   const before = limited.used;
+  limited.refused = false;
   const round = startRound(snapshot);
   const { signal } = new AbortController();
   const check = (evidence: Evidence[]) =>
@@ -562,7 +631,7 @@ async function runUnit(
 
   let questions: CodeQuestion[] = [];
   let checked: CheckedAnswer = { claims: [], stronger: null };
-  let failed: "invalid_output" | null = null;
+  let failed: Unit["failed"] = null;
   try {
     if (ref.kind === "prepare")
       questions = await prepareQuestions(round, limited.model, signal);
@@ -575,9 +644,18 @@ async function runUnit(
         signal,
       );
   } catch (error) {
-    if (!(error instanceof AgentError && error.code === "invalid_output"))
+    if (
+      !(error instanceof AgentError && error.code === "invalid_output") ||
+      !isExpected(error)
+    )
       throw error;
-    failed = "invalid_output";
+    const rejected = error.cause instanceof Rejected ? error.cause : null;
+    if (ref.kind === "prepare") questions = rejected?.kept ?? [];
+    failed = limited.refused
+      ? FAILED.refused
+      : ref.kind === "prepare" && rejected
+        ? FAILED.tooFew
+        : FAILED.noReply;
   }
   if (limited.failure) throw limited.failure.error;
 
@@ -629,18 +707,25 @@ export async function runAccuracy({
   print: Print;
 }): Promise<boolean> {
   await mkdir(dir, { recursive: true });
-  const units = await readResults(dir, cases);
+  const units = await readResults(dir, cases, modelName);
   const all = listUnits(cases);
   const limited = limitModel(model, maxRequests, clock);
   const snapshots = new Map<Case, Snapshot>();
 
+  const tooBig = new Set<UnitRef["kind"]>();
+
   for (const ref of all) {
+    if (units.has(ref.id)) continue;
     // A unit that might not fit is left for later, so no request is wasted.
-    if (
-      units.has(ref.id) ||
-      limited.used + MOST_REQUESTS[ref.kind] > maxRequests
-    )
+    const left = maxRequests - limited.used;
+    if (MOST_REQUESTS[ref.kind] > left) {
+      if (!tooBig.has(ref.kind))
+        print(
+          `Left for later: ${ref.id} can need ${MOST_REQUESTS[ref.kind]} requests, and this run has ${left} left.`,
+        );
+      tooBig.add(ref.kind);
       continue;
+    }
     try {
       const snapshot =
         snapshots.get(ref.from) ?? (await loadCase(ref.from, load));
@@ -648,7 +733,7 @@ export async function runAccuracy({
       const unit = await runUnit(ref, snapshot, limited, modelName);
       await saveUnit(dir, unit);
       units.set(ref.id, unit);
-      const ending = unit.failed ? ", but with no usable result" : "";
+      const ending = unit.failed ? `, but it failed: ${unit.failed}` : "";
       print(`Done: ${ref.id} (requests: ${unit.requests})${ending}`);
     } catch (error) {
       print(`Stopped at ${ref.id}, which was not saved. ${explain(error)}`);
@@ -658,11 +743,20 @@ export async function runAccuracy({
 
   await writeQuestions(dir, cases, units, print);
   const finished = units.size === all.length;
+  const least = Math.min(
+    ...all
+      .filter(({ id }) => !units.has(id))
+      .map(({ kind }) => MOST_REQUESTS[kind]),
+  );
+  const next =
+    least > maxRequests
+      ? `What is left needs --max-requests ${least} or more.`
+      : "Run the same command again to carry on from here.";
   print(`AI requests used: ${limited.used} of at most ${maxRequests}`);
   print(
     finished
       ? `All ${all.length} pieces of work are done.`
-      : `${units.size} of ${all.length} pieces of work are done. Run the same command again to carry on from here.`,
+      : `${units.size} of ${all.length} pieces of work are done. ${next}`,
   );
   return finished;
 }
@@ -711,7 +805,10 @@ export function score(
     const name = repoName(ref.from.repo);
     if (unit.kind === "prepare") {
       const lost = QUESTIONS - unit.questions.length;
-      if (lost) wrong.push(`${name}: ${lost} questions were never written`);
+      if (lost)
+        wrong.push(
+          `${name}: ${lost} ${lost === 1 ? "question" : "questions"} missing (${unit.failed})`,
+        );
       for (const question of unit.questions) {
         count(ref.id, question.basis);
         const mark = marks?.get(`${name} ${question.id}`);
@@ -735,7 +832,7 @@ export function score(
         continue;
       wrong.push(
         [
-          `${name}, question ${ref.question + 1}, ${ref.expected} answer: ${result === "failed" ? "no usable result" : result}`,
+          `${name}, question ${ref.question + 1}, ${ref.expected} answer: ${result === "failed" ? `no usable result (${unit.failed})` : result}`,
           `  Question: ${ref.from.questions[ref.question].text}`,
           `  Answer: ${ref.from.questions[ref.question][ref.expected]}`,
           ...claims.map((claim) => indent(showClaim(claim))),

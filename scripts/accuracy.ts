@@ -47,7 +47,7 @@ async function main(): Promise<boolean> {
   print(`Run ${run} with ${modelName}`);
 
   if (command.mode === "score") {
-    const units = await readResults(dir, cases);
+    const units = await readResults(dir, cases, modelName);
     const scored = score(cases, units, await loadMarks(dir, units));
     print(scoreText(scored));
     return scored.status === "PASS";

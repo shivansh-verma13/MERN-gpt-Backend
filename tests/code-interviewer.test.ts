@@ -9,6 +9,7 @@ import {
   checkAnswer,
   overall,
   prepareQuestions,
+  Rejected,
   startRound,
   type CheckedAnswer,
   type CodeQuestion,
@@ -196,6 +197,32 @@ test("preparing stops after 5 requests and the spare", async () => {
   assert.equal(requests[4].mustCall, "submit_questions");
   assert.equal(round.spare.left, 0);
   assert.equal(round.budget.used, 6);
+});
+
+test("too few questions still says which ones were kept", async () => {
+  const unreadable = { name: "submit_questions", args: { questions: "none" } };
+  const blocked = new AgentError("invalid_output", "Refused.");
+  const { model: two } = scripted(reply(opened, questions(...good(2))));
+  const { model: twoThenUnreadable } = scripted(
+    reply(opened, questions(...good(2))),
+    reply(unreadable),
+  );
+  let sent = 0;
+  const twoThenBlocked: AgentModel = async (request) => {
+    if (sent++) throw blocked;
+    return two(request);
+  };
+  for (const model of [two, twoThenUnreadable, twoThenBlocked])
+    await assert.rejects(
+      prepareQuestions(startRound(snapshot()), model, signal),
+      (error) => {
+        assert.ok(invalid(error));
+        const { cause } = error as Error;
+        assert.ok(cause instanceof Rejected);
+        assert.deepEqual(texts(cause.kept), ["Question 1?", "Question 2?"]);
+        return true;
+      },
+    );
 });
 
 test("a second submit only has to fill the gap", async () => {

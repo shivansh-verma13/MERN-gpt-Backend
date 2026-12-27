@@ -267,15 +267,16 @@ const spans = (text: string, pattern: RegExp) =>
 
 // Read once for all claims: where clauses and sentences end, and what turns a meaning.
 function readAnswer(answer: string) {
-  // A list belongs to the sentence that leads into it.
-  const joined = answer.replace(LIST_ITEM, (mark) => " ".repeat(mark.length));
+  // A list belongs to the sentence that leads into it. The comma stops an item
+  // that ends in "..." or "?!" from ending that sentence.
+  const joined = answer.replace(LIST_ITEM, (mark) => ",".padEnd(mark.length));
   const sentences = spans(joined, SENTENCE_END);
   // "No, it does" says the same as "it does".
   const opensWithNo = (from: number) => {
     const start = sentences.filter((end) => end.to <= from).at(-1)?.to ?? 0;
     return (
       /^no,/i.test(answer.slice(from, from + 3)) &&
-      !joined.slice(start, from).trim()
+      !/[^\s,]/.test(joined.slice(start, from))
     );
   };
   return {

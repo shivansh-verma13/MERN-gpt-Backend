@@ -584,6 +584,8 @@ const hidden: [string, string?][] = [
   ["It doesn't check sizes, trust every proxy, or log."],
   ["It never does these:\r\n\r\n- log\r\n- trust every proxy"],
   ["It never does these:\n1. Log bodies.\n2. trust every proxy."],
+  ["It never does these:\n- log bodies...\n- trust every proxy"],
+  ["It never does these:\n- log bodies?!\n- trust every proxy"],
   ["It never does these:\n\n- trust every proxy", "- trust every proxy"],
   ["It is not slow but it trusts them.", "it trusts them"],
   ["You'd think we trust every proxy, but we don't.", "we trust every proxy"],
@@ -608,6 +610,7 @@ for (const [answer, text = answer] of [
   ["It never does this:\n- log\n\nIt trusts them.", "It trusts them."],
   ["No, it trusts every proxy.", "it trusts every proxy"],
   ["It is slow.\nNo, it trusts every proxy.", "it trusts every proxy"],
+  ["\n- No, it trusts every proxy.", "it trusts every proxy"],
   ["It trusts every proxy. It does not log.", "It trusts every proxy."],
   ["It trusts every proxy. It does not log.", "It trusts every proxy"],
 ])

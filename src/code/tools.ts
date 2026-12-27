@@ -110,7 +110,7 @@ export function createTools(snapshot: Snapshot, ledger: Ledger) {
 
   const readFile = tool(
     "read_file",
-    `Read numbered lines of one file, at most ${MAX_READ_LINES} at a time. Lines start at 1 and both ends are included. Very long lines are cut and marked.`,
+    `Read numbered lines of one file, at most ${MAX_READ_LINES} at a time. Lines start at 1 and both ends are included. Very long lines are cut and marked. Quotes used as evidence must be complete lines.`,
     { path: z.string(), from: lineNumber, to: lineNumber },
     ({ path, from = 1, to = from + MAX_READ_LINES - 1 }) => {
       const all = files.get(path);
@@ -153,7 +153,9 @@ export function createTools(snapshot: Snapshot, ledger: Ledger) {
     "search_code",
     `Find lines containing a piece of plain text (not a pattern), ignoring letter case. The text must be on one line with at least 2 characters that are not spaces. Shows at most ${MAX_RESULTS} lines and counts them all.`,
     { text: z.string() },
-    ({ text }) => {
+    (args) => {
+      // Padding would find nothing and so seem to show the text is absent.
+      const text = args.text.trim();
       if (/[\r\n]/.test(text) || [...text.replace(/\s/g, "")].length < 2)
         return failed(
           "Search for text on a single line with at least 2 characters that are not spaces.",
@@ -176,7 +178,12 @@ export function createTools(snapshot: Snapshot, ledger: Ledger) {
         }
       ledger.searches.push({ text, hits });
       return {
-        output: { hits, results, more: hits > results.length },
+        output: {
+          searched: text,
+          hits,
+          results,
+          more: hits > results.length,
+        },
         step: `Searched the code for "${short(text)}", ${count(hits, "matching line")}`,
       };
     },

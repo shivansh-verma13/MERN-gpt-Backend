@@ -5,7 +5,21 @@ const MIN_QUOTE = 8;
 
 const lineBreaks = (text: string) => text.split("\n").length - 1;
 
-// Finds a quote in the file exactly as written, and works out its lines here.
+// The full lines around a match, or nothing if the match leaves out code on them.
+// Half a line can mean the opposite, as when a "//" or a "!" is dropped.
+function wholeLines(text: string, start: number, end: number) {
+  const first = text.lastIndexOf("\n", start - 1) + 1;
+  const next = text.indexOf("\n", end);
+  const last = next === -1 ? text.length : next;
+  if (
+    text.slice(first, start).trim() ||
+    !/^[\s;,{]*$/.test(text.slice(end, last))
+  )
+    return null;
+  return text.slice(first, last);
+}
+
+// Finds a quote of whole lines in the file, and works out its lines here.
 export function locate(
   snapshot: Snapshot,
   ledger: Ledger,
@@ -27,12 +41,14 @@ export function locate(
   ) {
     line += lineBreaks(text.slice(seen, at));
     seen = at;
-    found.push({
-      path,
-      from: line,
-      to: line + lineBreaks(wanted),
-      quote: wanted,
-    });
+    const full = wholeLines(text, at, at + wanted.length);
+    if (full !== null)
+      found.push({
+        path,
+        from: line,
+        to: line + lineBreaks(wanted),
+        quote: full,
+      });
   }
 
   // What was opened most recently is what the interviewer most likely means.
@@ -52,7 +68,7 @@ export function provedAbsent(
   ledger: Ledger,
   text: string,
 ): boolean {
-  const same = matcher(text, true);
+  const same = matcher(text.trim(), true);
   const searched = ledger.searches.filter((search) => same.test(search.text));
   return (
     snapshot.complete &&

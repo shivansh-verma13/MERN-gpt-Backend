@@ -21,6 +21,7 @@ type Output = {
   results: Line[];
   hits: number;
   more: boolean;
+  searched: string;
 };
 
 type Schema = { type: string; required?: string[]; properties: object };
@@ -291,4 +292,75 @@ test("provedAbsent needs a complete snapshot and a search with no hits", () => {
     provedAbsent({ ...snapshot, complete: false }, ledger, "rateLimit"),
     false,
   );
+});
+
+const inFile = (text: string, quote: string) => {
+  const { snapshot, ledger } = setup({ files: [{ path: "a.ts", text }] });
+  return locate(snapshot, ledger, "a.ts", quote);
+};
+
+test("locate refuses a quote that leaves out part of a line", () => {
+  const code = [
+    "// await verifySignature(req);",
+    "if (!isAdmin(user)) return deny();",
+    "if (isAdmin(user)) return allow();",
+    "const blocked = isAdmin(user) === false;",
+  ].join("\n");
+  for (const quote of [
+    "await verifySignature(req);",
+    "isAdmin(user)) return deny();",
+    "isAdmin(user)) return",
+    "Admin(user)) return deny();",
+    "const blocked = isAdmin(user)",
+    "return allow();\nconst blocked = isAdmin(user) === false;",
+    "if (isAdmin(user)) return allow();\nconst blocked",
+  ])
+    assert.equal(inFile(code, quote), null, quote);
+});
+
+test("locate returns whole lines, forgiving only the ends", () => {
+  const code = "  if (user.isReady) {  \n    start(user.id),\n  }\n";
+  assert.deepEqual(inFile(code, "if (user.isReady)"), {
+    path: "a.ts",
+    from: 1,
+    to: 1,
+    quote: "  if (user.isReady) {  ",
+  });
+  assert.deepEqual(inFile(code, "if (user.isReady) {  \n    start(user.id)"), {
+    path: "a.ts",
+    from: 1,
+    to: 2,
+    quote: "  if (user.isReady) {  \n    start(user.id),",
+  });
+  assert.equal(inFile("return allow();", "return allow()")?.from, 1);
+});
+
+test("locate passes over a partial occurrence for a whole-line one", () => {
+  const code = "// await save(item);\nawait save(item);";
+  assert.deepEqual(inFile(code, "await save(item);"), {
+    path: "a.ts",
+    from: 2,
+    to: 2,
+    quote: "await save(item);",
+  });
+  assert.equal(inFile(code, "// await save(item);")?.from, 1);
+});
+
+test("search_code trims the text, so padding proves nothing absent", () => {
+  const { snapshot, ledger, run } = setup({
+    files: [{ path: "a.ts", text: "rateLimit(app)\n" }],
+  });
+  const found = run("search_code", { text: "  rateLimit \n" });
+  assert.equal(found.output.searched, "rateLimit");
+  assert.equal(found.output.hits, 1);
+  assert.equal(
+    found.step,
+    'Searched the code for "rateLimit", 1 matching line',
+  );
+  assert.deepEqual(ledger.searches, [{ text: "rateLimit", hits: 1 }]);
+  assert.equal(provedAbsent(snapshot, ledger, " rateLimit "), false);
+
+  run("search_code", { text: " cors " });
+  assert.equal(provedAbsent(snapshot, ledger, "cors"), true);
+  assert.equal(provedAbsent(snapshot, ledger, " CORS\t"), true);
 });

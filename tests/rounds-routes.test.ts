@@ -8,6 +8,7 @@ import type { fetchSnapshot } from "../src/code/github.js";
 import { RepoError } from "../src/code/types.js";
 import { JsonStore } from "../src/store.js";
 import { ANSWER_MS } from "../src/rounds/answer.js";
+import { settleStale } from "../src/rounds/job.js";
 import { interviewerFrom } from "../src/runtime.js";
 
 const origin = "http://localhost:5174";
@@ -114,6 +115,8 @@ function answers(words: Words = {}) {
 type Reply = ReturnType<typeof reply>;
 type Behaviour = (request: Request) => Reply | Promise<Reply>;
 type Options = Partial<Config> & {
+  // To put a second server on the same data.
+  store?: Awaited<ReturnType<JsonStore["init"]>>;
   reader?: Behaviour;
   writer?: Behaviour;
   download?: typeof fetchSnapshot;
@@ -127,9 +130,10 @@ async function setup(t: TestContext, options: Options = {}) {
     reader = answers(),
     writer = answers(),
     download,
+    store: shared,
     ...overrides
   } = options;
-  const store = await new JsonStore().init();
+  const store = shared ?? (await new JsonStore().init());
   // Time passes, and timers run, only when a test says so.
   const timers = new Set<{ at: number; run: () => void }>();
   const time = {
@@ -1463,4 +1467,513 @@ test("a report takes the stronger answer out of the review and the export", asyn
   const reported = await s.send(u, shown, "reports", { n: 1, claim: 0 });
   assert.equal(reported.data.answers[0].checked.stronger, null);
   assert.doesNotMatch((await s.call(u, path)).text, /Zyx/);
+});
+
+// Holds the first `count` matching calls until all of them have arrived, so
+// that two servers act on the same copy of a round.
+type Held = (...args: unknown[]) => Promise<unknown>;
+function together(
+  t: TestContext,
+  store: Setup["store"],
+  method: "update" | "reserveMany",
+  count: number,
+  match: (args: unknown[]) => boolean = () => true,
+) {
+  const target = store as unknown as Record<typeof method, Held>;
+  const real = target[method].bind(store);
+  const held: (() => void)[] = [];
+  let arrived = 0;
+  t.mock.method(target, method, async (...args: unknown[]) => {
+    if (arrived < count && match(args)) {
+      arrived += 1;
+      await new Promise<void>((release) => {
+        held.push(release);
+        if (arrived === count) held.forEach((each) => each());
+      });
+    }
+    return real(...args);
+  });
+}
+type Setup = Awaited<ReturnType<typeof setup>>;
+const counting = (args: unknown[]) =>
+  args[0] === "code_rounds" && "requestsUsed" in (args[3] as object);
+const speakTo = (
+  s: Setup,
+  client: Awaited<ReturnType<Setup["user"]>>,
+  round: { id: string; version: number },
+) =>
+  s.call(
+    client,
+    `/api/code-rounds/${round.id}/transcribe`,
+    "POST",
+    Buffer.alloc(200),
+    {
+      "Content-Type": "audio/webm",
+      "X-Interview-Version": String(round.version),
+      "X-Audio-Consent": "true",
+    },
+  );
+// A reply that can't be used, which costs a request and saves no answer.
+const spoil = () => {
+  throw new AgentError("invalid_output", "SECRET unusable");
+};
+
+test("two servers answering at once send only what the round and the day say", async (t) => {
+  const a = await setup(t);
+  const b = await setup(t, { store: a.store });
+  const u = await a.user();
+  const round = await a.ready(u);
+  const before = await a.row(round.id);
+  const real = () => a.sent.length + b.sent.length;
+  const sent = real();
+  together(t, a.store, "update", 2, counting);
+  const replies = await Promise.all([
+    a.answer(u, round, 1),
+    b.answer(u, round, 1),
+  ]);
+  assert.deepEqual(replies.map((r) => r.status).sort(), [200, 409]);
+  assert.equal(replies.find((r) => r.status === 409)!.data.code, "changed");
+  const row = await a.row(round.id);
+  assert.equal(real() - sent, 1);
+  assert.equal(row.requestsUsed - before.requestsUsed, 1);
+  assert.equal(row.reserved.sent - before.reserved.sent, 1);
+});
+
+test("failing tries on two servers never pass the round's requests", async (t) => {
+  const a = await setup(t);
+  const b = await setup(t, { store: a.store });
+  const u = await a.user();
+  let round = await a.ready(u);
+  const before = await a.row(round.id);
+  const real = () => a.sent.length + b.sent.length;
+  const sent = real();
+  a.behaviour.reader = b.behaviour.reader = spoil;
+  for (let i = 0; i < 10; i++) {
+    together(t, a.store, "update", 2, counting);
+    const replies = await Promise.all([
+      a.answer(u, round, 1),
+      b.answer(u, round, 1),
+    ]);
+    t.mock.restoreAll();
+    round = await a.get(u, round.id);
+    if (replies.every((r) => r.data.code === "no_requests")) break;
+  }
+  const row = await a.row(round.id);
+  assert.equal(real() - sent, row.requestsUsed - before.requestsUsed);
+  assert.equal(real() - sent, row.reserved.sent - before.reserved.sent);
+  assert.ok(row.requestsUsed <= 5);
+});
+
+test("three recordings at once with one left send one", async (t) => {
+  let heard = 0;
+  const transcribe = async () => {
+    heard += 1;
+    return { transcript: "I saved the owner.", tokens: 1 };
+  };
+  const a = await setup(t, { transcribe });
+  const others = [
+    await setup(t, { transcribe, store: a.store }),
+    await setup(t, { transcribe, store: a.store }),
+  ];
+  const u = await a.user();
+  let round = await a.ready(u, { repo: REPO });
+  assert.equal((await speakTo(a, u, round)).status, 200);
+  round = await a.get(u, round.id);
+  const before = await a.row(round.id);
+  together(t, a.store, "reserveMany", 3);
+  const replies = await Promise.all(
+    [a, ...others].map((s) => speakTo(s, u, round)),
+  );
+  assert.deepEqual(replies.map((r) => r.status).sort(), [200, 409, 409]);
+  assert.equal(heard, 2);
+  const row = await a.row(round.id);
+  assert.deepEqual(row.recordings, [1, 1]);
+  assert.equal(row.reserved.sent, before.reserved.sent + 1);
+});
+
+test("no recording is sent for a question that was just answered elsewhere", async (t) => {
+  let heard = 0;
+  const a = await setup(t, {
+    transcribe: async () => {
+      heard += 1;
+      return { transcript: "I saved the owner.", tokens: 1 };
+    },
+  });
+  const b = await setup(t, { store: a.store });
+  const u = await a.user();
+  const round = await a.ready(u);
+  const reserve = a.store.reserveMany.bind(a.store);
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  let waiting = false;
+  const mock = t.mock.method(
+    a.store,
+    "reserveMany",
+    async (...args: Parameters<typeof reserve>) => {
+      waiting = true;
+      await held;
+      return reserve(...args);
+    },
+  );
+  const speaking = speakTo(a, u, round);
+  await until(() => waiting);
+  assert.equal((await b.answer(u, round, 1)).status, 200);
+  release();
+  const reply = await speaking;
+  mock.mock.restore();
+  assert.equal(reply.status, 409);
+  assert.equal(reply.data.code, "changed");
+  assert.equal(heard, 0);
+  assert.deepEqual((await a.row(round.id)).recordings ?? [], []);
+});
+
+test("a rating made on another server does not stop an answer", async (t) => {
+  const a = await setup(t);
+  const b = await setup(t, { store: a.store });
+  const u = await a.user();
+  const round = await a.ready(u);
+  const before = await a.row(round.id);
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  a.behaviour.reader = async (request) => {
+    await held;
+    return answers()(request);
+  };
+  const sent = a.sent.length;
+  const answering = a.answer(u, round, 1);
+  await until(() => a.sent.length > sent);
+  const rated = await b.send(u, await b.get(u, round.id), "ratings", {
+    n: 2,
+    good: true,
+  });
+  assert.equal(rated.status, 200, rated.text);
+  release();
+  const reply = await answering;
+  assert.equal(reply.status, 200, reply.text);
+  assert.equal(reply.data.ratings.length, 1);
+  const row = await a.row(round.id);
+  assert.equal(row.requestsUsed - before.requestsUsed, a.sent.length - sent);
+});
+
+test("a stranger gets 404 while the owner's request runs", async (t) => {
+  const s = await setup(t);
+  const u = await s.user();
+  const other = await s.user();
+  const round = await s.ready(u);
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  s.behaviour.reader = async (request) => {
+    await held;
+    return answers()(request);
+  };
+  const sent = s.sent.length;
+  const first = s.answer(u, round, 1);
+  await until(() => s.sent.length > sent);
+  const base = `/api/code-rounds/${round.id}`;
+  const replies = [
+    await s.answer(other, round, 1),
+    await s.call(other, base, "DELETE"),
+    await s.send(other, round, "retry"),
+    await s.send(other, round, "reports", { n: 1, claim: 0 }),
+    await s.send(other, round, "ratings", { n: 1, good: true }),
+    await s.call(other, `${base}/events`, "POST", {
+      id: randomUUID(),
+      type: "window_blur",
+      at: new Date().toISOString(),
+    }),
+    await speakTo(s, other, round),
+  ];
+  release();
+  await first;
+  for (const reply of replies)
+    assert.deepEqual([reply.status, reply.data.code], [404, "not_found"]);
+});
+
+test("a correction that runs out of its own time keeps the usable first check", async (t) => {
+  const s = await setup(t, { timeout: 20_000 });
+  const u = await s.user();
+  const round = await s.ready(u, { repo: REPO });
+  const before = await s.row(round.id);
+  let requests = 0;
+  s.behaviour.reader = (request) => {
+    if (++requests > 1) return new Promise<never>(() => {});
+    const first = answers()(request);
+    (first.calls[0].args as { claims: object[] }).claims.push({
+      text: "never said",
+      result: "supported",
+      quotes: [],
+      absent: [],
+      note: "",
+    });
+    return first;
+  };
+  const answering = s.answer(u, round, 1);
+  await until(() => requests === 2);
+  s.time.advance(20_000);
+  const reply = await answering;
+  assert.equal(reply.status, 200, reply.text);
+  assert.equal(reply.data.answers[0].checked.claims.length, 1);
+  // Both were sent, so both count.
+  assert.equal((await s.row(round.id)).requestsUsed, before.requestsUsed + 2);
+});
+
+test("a completed round whose requests were not given back is swept", async (t) => {
+  const s = await setup(t);
+  const u = await s.user();
+  let round = await s.ready(u, { repo: REPO });
+  round = (await s.answer(u, round, 1)).data;
+  round = (await s.answer(u, round, 2)).data;
+  const update = s.store.update.bind(s.store);
+  const mock = t.mock.method(
+    s.store,
+    "update",
+    async (...args: Parameters<typeof update>) => {
+      // Settling is the only save that changes just what is set aside.
+      if ("reserved" in args[3] && !("requestsUsed" in args[3]))
+        throw new Error("SECRET store down");
+      return update(...args);
+    },
+  );
+  const reply = await s.answer(u, round, 3);
+  mock.mock.restore();
+  assert.equal(reply.data.status, "completed");
+  const { sent } = (await s.row(round.id)).reserved;
+  assert.ok((await s.usage(u.id)).code > sent - 1);
+  assert.equal(await settleStale(s.store, s.time.now), 1);
+  const row = await s.row(round.id);
+  assert.equal(row.reserved.amount, row.reserved.sent);
+  assert.equal(row.status, "completed");
+  assert.equal((await s.usage(u.id)).code, row.reserved.sent);
+  assert.equal(await settleStale(s.store, s.time.now), 0);
+});
+
+test("a recording lost to the network or a 429 is not one of the two", async (t) => {
+  let failure: Error = new Error();
+  const s = await setup(t, {
+    transcribe: async () => {
+      throw failure;
+    },
+  });
+  const u = await s.user();
+  let round = await s.ready(u, { repo: REPO });
+  for (const error of [
+    new ApiError({ status: 429, message: "SECRET quota" }),
+    new TypeError("fetch failed"),
+    new TypeError("terminated"),
+  ]) {
+    failure = error;
+    assert.equal((await speakTo(s, u, round)).status, 502);
+    round = await s.get(u, round.id);
+    assert.deepEqual((await s.row(round.id)).recordings, []);
+  }
+});
+
+test("a recording is not sent once the person has left", async (t) => {
+  let heard = 0;
+  const s = await setup(t, {
+    transcribe: async () => {
+      heard += 1;
+      return { transcript: "I saved the owner.", tokens: 1 };
+    },
+  });
+  const u = await s.user();
+  const round = await s.ready(u, { repo: REPO });
+  const before = await s.row(round.id);
+  const update = s.store.update.bind(s.store);
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  let waiting = false;
+  let saves = 0;
+  t.mock.method(
+    s.store,
+    "update",
+    async (...args: Parameters<typeof update>) => {
+      if ("recordings" in args[3] && ++saves === 1) {
+        waiting = true;
+        await held;
+      }
+      return update(...args);
+    },
+  );
+  const leave = new AbortController();
+  const real = globalThis.fetch;
+  const fetching = t.mock.method(globalThis, "fetch", ((url, init) =>
+    real(url, { ...init, signal: leave.signal })) as typeof fetch);
+  const speaking = speakTo(s, u, round).catch(() => "left");
+  await until(() => waiting);
+  leave.abort();
+  fetching.mock.restore();
+  // Long enough for the server to see the connection close.
+  await new Promise((r) => setTimeout(r, 100));
+  release();
+  await speaking;
+  // Counted, then taken back.
+  await until(() => saves === 2);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(heard, 0);
+  const row = await s.row(round.id);
+  assert.deepEqual(row.recordings, []);
+  assert.equal(row.reserved.sent, before.reserved.sent);
+});
+
+test("an answer dropped because the person left is counted as left", async (t) => {
+  const s = await setup(t);
+  const u = await s.user();
+  const round = await s.ready(u);
+  s.behaviour.reader = () => new Promise<never>(() => {});
+  const leave = new AbortController();
+  const real = globalThis.fetch;
+  const sent = s.sent.length;
+  const fetching = t.mock.method(globalThis, "fetch", ((url, init) =>
+    real(url, { ...init, signal: leave.signal })) as typeof fetch);
+  const answering = s.answer(u, round, 1).catch(() => "left");
+  await until(() => s.sent.length > sent);
+  leave.abort();
+  fetching.mock.restore();
+  await answering;
+  await new Promise((r) => setTimeout(r, 100));
+  await s.settled();
+  const counts = (await s.counts())!;
+  assert.equal(counts["steps:answer:left"], 1);
+  assert.equal(counts["steps:answer:timeout"], undefined);
+});
+
+test("deleting says it worked even if the repo copy stays, and it is removed later", async (t) => {
+  const s = await setup(t);
+  const u = await s.user();
+  const other = await s.user();
+  const first = await s.ready(u, { repo: REPO });
+  const remove = s.store.remove.bind(s.store);
+  const broken = () =>
+    t.mock.method(
+      s.store,
+      "remove",
+      async (...args: Parameters<typeof remove>) => {
+        if (args[0] === "repo_snapshots") throw new Error("SECRET store down");
+        return remove(...args);
+      },
+    );
+  let mock = broken();
+  const path = `/api/code-rounds/${first.id}`;
+  assert.equal((await s.call(u, path, "DELETE")).status, 200);
+  mock.mock.restore();
+  assert.match(s.logs.join("\n"), /snapshot_remove_failed/);
+  assert.doesNotMatch(s.logs.join("\n"), /SECRET/);
+  // Only its owner can have it removed.
+  assert.equal((await s.call(other, path, "DELETE")).status, 404);
+  assert.ok(await s.store.get("repo_snapshots", first.id));
+  assert.equal((await s.call(u, path, "DELETE")).status, 200);
+  assert.equal(await s.store.get("repo_snapshots", first.id), null);
+  assert.equal((await s.call(u, path, "DELETE")).status, 404);
+
+  s.time.now += 86_400_000;
+  const second = await s.ready(u, { repo: REPO });
+  mock = broken();
+  await s.call(u, `/api/code-rounds/${second.id}`, "DELETE");
+  mock.mock.restore();
+  await settleStale(s.store, s.time.now);
+  assert.equal(await s.store.get("repo_snapshots", second.id), null);
+});
+
+test("two servers fetching the same repo again both use it", async (t) => {
+  const waiting: (() => void)[] = [];
+  let hold = false;
+  const download = async () => {
+    if (hold) await new Promise<void>((r) => waiting.push(r));
+    return snapshotOf();
+  };
+  const a = await setup(t, { download });
+  const b = await setup(t, { download, store: a.store });
+  const u = await a.user();
+  const round = await a.ready(u, { repo: REPO });
+  await a.store.remove("repo_snapshots", round.id, {});
+  hold = true;
+  const both = Promise.all([a.answer(u, round, 1), b.answer(u, round, 1)]);
+  await until(() => waiting.length === 2);
+  waiting.forEach((release) => release());
+  const replies = await both;
+  assert.deepEqual(replies.map((r) => r.status).sort(), [200, 409]);
+  assert.equal(replies.find((r) => r.status === 409)!.data.code, "changed");
+});
+
+test("a recording that can't be counted says so about the recording", async (t) => {
+  const s = await setup(t, {
+    transcribe: async () => ({ transcript: "Hello there.", tokens: 1 }),
+  });
+  const u = await s.user();
+  const round = await s.ready(u);
+  t.mock.method(s.store, "reserveMany", async () => {
+    throw new Error("SECRET store down");
+  });
+  const reply = await speakTo(s, u, round);
+  assert.equal(reply.status, 502);
+  assert.equal(reply.data.code, "transcription_failed");
+  assert.match(reply.data.error, /recording/);
+  assert.doesNotMatch(reply.data.error, /answer was not saved|SECRET/);
+});
+
+test("a rating changed on a later day makes no day's count negative", async (t) => {
+  const s = await setup(t);
+  const u = await s.user();
+  let round = await s.ready(u);
+  round = (await s.send(u, round, "ratings", { n: 1, good: true })).data;
+  await s.settled();
+  s.time.now += 86_400_000;
+  const changed = await s.send(u, round, "ratings", { n: 1, good: false });
+  assert.equal(changed.status, 200, changed.text);
+  await s.settled();
+  const days = await s.store.countsBetween(DAY, "2026-10-05");
+  const totals: Record<string, number> = {};
+  for (const { counts } of days)
+    for (const [name, count] of Object.entries(counts)) {
+      assert.ok(count >= 0, name);
+      totals[name] = (totals[name] ?? 0) + count;
+    }
+  assert.equal(totals["ratings:role:good"], 0);
+  assert.equal(totals["ratings:role:bad"], 1);
+});
+
+test("at the default limits a code round has room for its six recordings, and no second round", async (t) => {
+  const s = await setup(t, {
+    codeDailyLimit: undefined,
+    transcribe: async () => ({ transcript: "Hello there.", tokens: 1 }),
+  });
+  const u = await s.user();
+  let round = await s.ready(u, { repo: REPO });
+  const speakTwice = async () => {
+    for (let i = 0; i < 2; i++) {
+      const reply = await speakTo(s, u, round);
+      assert.equal(reply.status, 200, reply.text);
+      round = await s.get(u, round.id);
+    }
+  };
+  await speakTwice();
+  // Failed tries use up all but the one request each question needs.
+  s.behaviour.reader = spoil;
+  while ((await s.row(round.id)).requestsUsed < 9) {
+    await s.answer(u, round, 1);
+    round = await s.get(u, round.id);
+  }
+  s.behaviour.reader = answers();
+  round = (await s.answer(u, round, 1)).data;
+  await speakTwice();
+  round = (await s.answer(u, round, 2)).data;
+  await speakTwice();
+  const last = await s.answer(u, round, 3);
+  assert.equal(last.data.status, "completed", last.text);
+  const row = await s.row(round.id);
+  assert.equal(row.requestsUsed, 12);
+  assert.equal(row.recordings!.length, 6);
+  // The writer's request, one of the 12, comes from its own share.
+  assert.deepEqual(
+    [(await s.usage(u.id)).code, (await s.usage(u.id)).writer],
+    [17, 1],
+  );
+  const another = await s.call(
+    await s.user(),
+    "/api/code-rounds",
+    "POST",
+    s.body({ repo: REPO }),
+  );
+  assert.deepEqual([another.status, another.data.limit], [429, "site"]);
 });

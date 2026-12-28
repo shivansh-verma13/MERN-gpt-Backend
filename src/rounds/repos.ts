@@ -101,7 +101,12 @@ export function createRepos({
     };
     // Update first: an expired row still there would refuse an insert.
     if (!(await store.update("repo_snapshots", row.id, {}, value)))
-      await store.insert("repo_snapshots", { id: row.id, ...value });
+      await store
+        .insert("repo_snapshots", { id: row.id, ...value })
+        // Another server saved the same repo first.
+        .catch((error) => {
+          if (error?.code !== 11000) throw error;
+        });
     // Deleted while this was on its way, so none of its text is kept.
     if (!(await store.get("code_rounds", row.id))) {
       await store.remove("repo_snapshots", row.id, {});

@@ -20,7 +20,8 @@ export type CountName =
   | "first_questions";
 
 export type Recorder = {
-  count(name: CountName, by?: number): void;
+  // Today's counts, unless another day is named.
+  count(name: CountName, by?: number, day?: string): void;
   step(
     round: string,
     info: { step: string; model?: string; ms: number; result: string },
@@ -40,8 +41,11 @@ export function createRecorder(store: Store, clock: Clock) {
     pending.add(done);
   }
   const recorder: Recorder = {
-    count(name, by = 1) {
-      const day = new Date(clock.now()).toISOString().slice(0, 10);
+    count(
+      name,
+      by = 1,
+      day = new Date(clock.now()).toISOString().slice(0, 10),
+    ) {
       run(async () => store.addCounts(day, { [name]: by }));
     },
     // The times are sums, to be divided by how many steps went "ok".

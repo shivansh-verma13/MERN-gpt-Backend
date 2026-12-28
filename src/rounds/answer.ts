@@ -66,6 +66,46 @@ export function plainCoaching(answer: string): Coaching {
   };
 }
 
+// One request ran out of its own time. It was sent, so unlike a busy reply it
+// counts, and a check already received is still used.
+class TimedOut extends AgentError {
+  constructor() {
+    super("invalid_output", "The request took too long.");
+  }
+}
+
+// What the requests and recordings of a round come to. Only another call's
+// sending, or another answer, changes these while this one holds the round.
+const counts = (row: CodeRound) => ({
+  used: row.requestsUsed,
+  answers: row.answers.length,
+  recordings: String(row.recordings ?? []),
+  day: row.reserved.day,
+  sent: row.reserved.sent,
+});
+
+// Throws once another call has sent or saved since `keep` was last called. A
+// report, a rating or an event changes none of this.
+function holding(row: CodeRound) {
+  let seen = counts(row);
+  return {
+    keep() {
+      seen = counts(row);
+    },
+    check() {
+      const now = counts(row);
+      if (
+        now.used !== seen.used ||
+        now.answers !== seen.answers ||
+        now.recordings !== seen.recordings ||
+        // What was sent starts again on a new day.
+        (now.day === seen.day && now.sent !== seen.sent)
+      )
+        throw changed();
+    },
+  };
+}
+
 // Every message is our own: none of an error's words are passed on.
 function replyFor(error: unknown, aborted: boolean, now: number) {
   if (error instanceof HttpError) return error;
@@ -75,7 +115,7 @@ function replyFor(error: unknown, aborted: boolean, now: number) {
     const limit = error.reason.slice(0, -"_limit".length);
     return limitReached(limit as "account" | "site" | "writer", now);
   }
-  if (aborted || (error instanceof Stop && error.reason === "timeout"))
+  if (aborted || error instanceof TimedOut)
     return new HttpError(504, `The check took too long. ${lost}`, "timeout");
   if (error instanceof RepoError || error instanceof Stop)
     return new HttpError(
@@ -101,6 +141,19 @@ function replyFor(error: unknown, aborted: boolean, now: number) {
         }[error.code]
       : ([502, "The answer could not be checked.", "ai_failed"] as const);
   return new HttpError(status, `${message} ${lost}`, code);
+}
+
+// The same, for a recording that was never sent.
+function recordingReplyFor(error: unknown, aborted: boolean, now: number) {
+  const reply = replyFor(error, aborted, now);
+  // These already say what happened.
+  if (error instanceof HttpError || ["limit", "changed"].includes(reply.code!))
+    return reply;
+  return new HttpError(
+    aborted ? 504 : 502,
+    "Your recording could not be counted, so it was not written out. Record it again or type your answer.",
+    aborted ? "timeout" : "transcription_failed",
+  );
 }
 
 export function createAnswering({
@@ -149,7 +202,7 @@ export function createAnswering({
     async (request) => {
       const limit = new AbortController();
       const cancel = clock.after(config.timeout, () =>
-        limit.abort(new Stop("timeout")),
+        limit.abort(new TimedOut()),
       );
       const signal = AbortSignal.any([request.signal, limit.signal]);
       try {
@@ -164,13 +217,17 @@ export function createAnswering({
   // question's recordings.
   async function countSpoken(row: CodeRound, signal: AbortSignal) {
     const n = row.answers.length + 1;
+    const held = holding(row);
     const recordings = () => row.recordings ?? [];
-    if (recordings().filter((each) => each === n).length >= MAX_RECORDINGS)
-      throw new HttpError(
-        409,
-        "This question has had its recordings. Type your answer instead.",
-        "recording_limit",
-      );
+    const capped = () => {
+      if (recordings().filter((each) => each === n).length >= MAX_RECORDINGS)
+        throw new HttpError(
+          409,
+          "This question has had its recordings. Type your answer instead.",
+          "recording_limit",
+        );
+    };
+    capped();
     let counted = false;
     const giveBack = async () => {
       if (!counted) return;
@@ -195,11 +252,14 @@ export function createAnswering({
         },
         false,
       );
+    // Asked of every fresh copy, before anything more is counted on it.
     const open = () => {
       if (row.status !== "ready") throw new Superseded();
+      held.check();
+      capped();
     };
-    open();
     try {
+      open();
       await more();
       await countSend({
         share: "main",
@@ -211,6 +271,7 @@ export function createAnswering({
         state: () => ({ recordings: [...recordings(), n] }),
         write: async (patch) => {
           const saved = await tryWrite(row, patch);
+          if (saved) held.keep();
           if (saved && patch.recordings) counted = true;
           return saved;
         },
@@ -219,7 +280,7 @@ export function createAnswering({
     } catch (error) {
       // It was never sent.
       await giveBack().catch(() => {});
-      throw replyFor(error, signal.aborted, clock.now());
+      throw recordingReplyFor(error, signal.aborted, clock.now());
     }
     record.count("requests:transcribe");
     return giveBack;
@@ -262,10 +323,23 @@ export function createAnswering({
       ledger,
     });
 
+    const held = holding(row);
+    // Saves what this answer has used, over its own counts only.
+    async function count() {
+      for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
+        held.check();
+        if (await tryWrite(row, state())) return held.keep();
+      }
+      throw changed();
+    }
+
     const controller = new AbortController();
     const { signal } = controller;
+    let gone = false;
     const closed = () => {
-      if (!res.writableEnded) controller.abort();
+      if (res.writableEnded || signal.aborted) return;
+      gone = true;
+      controller.abort();
     };
     res.on("close", closed);
     const cancel = clock.after(ANSWER_MS, () => controller.abort());
@@ -281,6 +355,7 @@ export function createAnswering({
           check() {
             if (row.status !== "ready" || row.answers.length !== n - 1)
               throw new Superseded();
+            held.check();
           },
           short: (spare, { day }) => day !== today() || spare <= 0,
           // Everything the round may still send, this request included.
@@ -293,7 +368,11 @@ export function createAnswering({
               false,
             ),
           state,
-          write: (patch) => tryWrite(row, patch),
+          write: async (patch) => {
+            const saved = await tryWrite(row, patch);
+            if (saved) held.keep();
+            return saved;
+          },
           drop: () => new Superseded(),
         }),
       onSent: (model) => record.count(`requests:${model}`),
@@ -306,7 +385,9 @@ export function createAnswering({
       ),
     );
 
-    try {
+    // Set when another call sent or saved meanwhile. This one then saves nothing.
+    let lost = false;
+    async function assess() {
       if (!question.code)
         return {
           checked: null,
@@ -328,9 +409,14 @@ export function createAnswering({
         checked: await run(round, question.code, answer, model, signal),
         coaching: null,
       };
+    }
+
+    let assessed;
+    try {
+      assessed = await assess();
     } catch (error) {
       const reply = replyFor(error, signal.aborted, clock.now());
-      result = reply.code!;
+      result = gone ? "left" : reply.code!;
       if (reply.code === "ai_failed")
         console.log(
           JSON.stringify({
@@ -350,12 +436,15 @@ export function createAnswering({
       });
       // What was used stays used, whether or not the answer is saved. A round
       // stopped meanwhile gives back what was just set aside for it.
-      await write(row, state)
+      await count()
         .then(() => row.status === "stopped" && allowance.settle(row))
-        .catch(() =>
-          console.log(JSON.stringify({ event: "answer_count_failed" })),
-        );
+        .catch((error) => {
+          if (error instanceof HttpError) lost = true;
+          else console.log(JSON.stringify({ event: "answer_count_failed" }));
+        });
     }
+    if (lost) throw changed();
+    return assessed;
   }
 
   return { check, countSpoken };

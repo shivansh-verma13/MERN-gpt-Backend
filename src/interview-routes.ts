@@ -97,8 +97,9 @@ export async function transcribeClip(
     id: string;
     session: { version: number; open: boolean; mode: "demo" | "live" };
     fail: Fail;
-    // Takes the request from its limits, just before it is sent.
-    count(): Promise<void>;
+    // Takes the request from its limits, just before it is sent. The signal
+    // fires if it is no longer wanted.
+    count(signal: AbortSignal): Promise<void>;
     reply(output: { transcript: string }): unknown;
   },
 ) {
@@ -131,7 +132,7 @@ export async function transcribeClip(
   const timer = setTimeout(() => controller.abort(), config.timeout);
   const started = performance.now();
   try {
-    await count();
+    await count(controller.signal);
     const result = await Promise.race([
       config.transcribe(
         req.body,

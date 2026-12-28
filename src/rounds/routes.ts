@@ -94,9 +94,15 @@ const RatingInput = z.object({
   share: z.literal(false).default(false),
 });
 
-// The transcriber passes on the SDK's own errors.
-const isBusyClip = (error: unknown) =>
-  isBusy(error) || (error instanceof ApiError && error.status >= 500);
+// The transcriber passes on the SDK's own errors. A clip that the service
+// turned away, or that never reached it, was not heard.
+const isBusyClip = (error: unknown, signal: AbortSignal) =>
+  isBusy(error) ||
+  (error instanceof ApiError &&
+    (error.status === 429 || error.status >= 500)) ||
+  (!signal.aborted &&
+    error instanceof TypeError &&
+    /^(fetch failed|terminated)$/.test(error.message));
 
 function parse<T>(schema: z.ZodType<T>, body: unknown): T {
   const parsed = schema.safeParse(body);
@@ -245,14 +251,17 @@ export function registerCodeRounds(
     return round;
   }
 
+  // Held by owner and round, so that nobody else learns that one is running.
   const locks = new Set<string>();
-  async function locked<T>(id: string, run: () => Promise<T>) {
-    if (locks.has(id)) throw busy();
-    locks.add(id);
+  const lockOf = (req: Request, res: Response) =>
+    `${res.locals.user.id}:${req.params.id}`;
+  async function locked<T>(key: string, run: () => Promise<T>) {
+    if (locks.has(key)) throw busy();
+    locks.add(key);
     try {
       return await run();
     } finally {
-      locks.delete(id);
+      locks.delete(key);
     }
   }
   // Starts of one account take turns, so a second press finds the first round.
@@ -471,7 +480,13 @@ export function registerCodeRounds(
     wrap(async (req, res) => {
       const id = String(req.params.id);
       const ownerId = res.locals.user.id;
-      await locked(id, async () => {
+      await locked(lockOf(req, res), async () => {
+        // A repo copy whose round is gone, left by a removal that failed.
+        if (
+          !(await store.get("code_rounds", id)) &&
+          (await store.remove("repo_snapshots", id, { ownerId }))
+        )
+          return res.json({ ok: true });
         for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
           let round = await own(id, ownerId);
           // Stopped first, so that a job still running sends nothing more.
@@ -497,7 +512,12 @@ export function registerCodeRounds(
             !(await store.remove("code_rounds", id, { ownerId, version }))
           )
             continue;
-          await store.remove("repo_snapshots", id, {});
+          // The round is gone, so a copy left now is removed later.
+          await store
+            .remove("repo_snapshots", id, {})
+            .catch(() =>
+              console.log(JSON.stringify({ event: "snapshot_remove_failed" })),
+            );
           return res.json({ ok: true });
         }
         throw busy();
@@ -512,7 +532,7 @@ export function registerCodeRounds(
       const input = parse(RetryInput, req.body);
       const id = String(req.params.id);
       const ownerId = res.locals.user.id;
-      await locked(id, async () => {
+      await locked(lockOf(req, res), async () => {
         const round = await own(id, ownerId);
         const retries = round.retries ?? [];
         if (shownStatus(round, now()) !== "stopped") {
@@ -562,7 +582,7 @@ export function registerCodeRounds(
       const input = parse(AnswerInput, req.body);
       const id = String(req.params.id);
       const ownerId = res.locals.user.id;
-      await locked(id, async () => {
+      await locked(lockOf(req, res), async () => {
         const round = await own(id, ownerId);
         if (round.answers.some((a) => a.requestId === input.requestId))
           return res.json(show(round));
@@ -639,7 +659,7 @@ export function registerCodeRounds(
     wrap(async (req, res) => {
       const input = parse(ReportInput, req.body);
       const id = String(req.params.id);
-      await locked(id, async () => {
+      await locked(lockOf(req, res), async () => {
         const round = await own(id, res.locals.user.id);
         const { n, claim } = input;
         if (round.reports.some((r) => r.n === n && r.claim === claim))
@@ -663,7 +683,7 @@ export function registerCodeRounds(
     wrap(async (req, res) => {
       const input = parse(RatingInput, req.body);
       const id = String(req.params.id);
-      await locked(id, async () => {
+      await locked(lockOf(req, res), async () => {
         const round = await own(id, res.locals.user.id);
         const { n, good, reason } = input;
         const old = round.ratings.find((r) => r.n === n);
@@ -673,21 +693,29 @@ export function registerCodeRounds(
         const question = round.questions.find((q) => q.n === n);
         if (!question)
           throw fail(404, "That question was not found.", "not_found");
+        const day = at().slice(0, 10);
         await save(round, {
           ratings: [
             ...round.ratings.filter((r) => r.n !== n),
-            { n, good, reason },
+            { n, good, reason, day },
           ],
         });
         // A changed rating moves its count, so each question counts once.
-        const count = (rating: (typeof round.ratings)[number], by: number) => {
+        // It is taken off the day it was counted on, so none goes below zero.
+        const count = (
+          rating: Pick<
+            (typeof round.ratings)[number],
+            "good" | "reason" | "day"
+          >,
+          by: number,
+        ) => {
           const kind = rating.good ? "good" : "bad";
-          record.count(`ratings:${question.kind}:${kind}`, by);
+          record.count(`ratings:${question.kind}:${kind}`, by, rating.day);
           if (rating.reason)
-            record.count(`ratings:reason:${rating.reason}`, by);
+            record.count(`ratings:reason:${rating.reason}`, by, rating.day);
         };
-        if (old) count(old, -1);
-        count({ n, good, reason }, 1);
+        if (old?.day) count(old, -1);
+        count({ good, reason, day }, 1);
         res.json(show(round));
       });
     }),
@@ -702,7 +730,7 @@ export function registerCodeRounds(
       const load = () => own(id, res.locals.user.id);
       await recordEvent(res, input, {
         locks,
-        id,
+        id: lockOf(req, res),
         fail,
         load,
         // A job may save in between, so try the latest copy. The version
@@ -748,27 +776,26 @@ export function registerCodeRounds(
               try {
                 return await transcribe(...clip);
               } catch (error) {
-                if (isBusyClip(error)) await notCounted().catch(() => {});
+                if (isBusyClip(error, clip[2]))
+                  await notCounted().catch(() => {});
                 throw error;
               }
             }),
         },
         blocked: blocked(req),
         locks,
-        id,
+        id: lockOf(req, res),
         session: {
           version: round.version,
           open: shownStatus(round, now()) === "ready",
           mode: round.mode,
         },
         fail,
-        count: async () => {
+        count: async (signal) => {
           latest = await own(id, ownerId);
           if (latest.version !== round.version) throw changed();
-          notCounted = await answering.countSpoken(
-            latest,
-            AbortSignal.timeout(config.timeout),
-          );
+          // Called off if the person leaves before it is sent.
+          notCounted = await answering.countSpoken(latest, signal);
         },
         // Counting the request changed the round.
         reply: (output) => res.json({ ...output, version: latest.version }),

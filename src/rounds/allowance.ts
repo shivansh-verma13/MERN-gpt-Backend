@@ -28,7 +28,8 @@ export function createAllowance(store: Store, limits: Limits) {
   const {
     dailyLimit,
     globalDailyLimit = 18,
-    codeDailyLimit = 12,
+    // One round of 12 and its 6 recordings.
+    codeDailyLimit = 18,
     writerDailyLimit = 16,
   } = limits;
 

@@ -29,8 +29,9 @@ services:
         value: "10"
       - key: AI_PRACTICE_DAILY_LIMIT
         value: "18"
+      # One code round of 12 requests and its 6 recordings.
       - key: AI_CODE_DAILY_LIMIT
-        value: "12"
+        value: "18"
       - key: AI_WRITER_DAILY_LIMIT
         value: "16"
       - key: WRITER_BACKUP

@@ -32,8 +32,9 @@ export const STALE_MS = 90_000,
   MAX_JOB_MS = 300_000;
 const BUSY_WAITS = [5000, 15_000];
 const SWEEP_MS = 120_000;
-// The rest are older and have mostly been settled already.
-const STOPPED_SWEPT = 50;
+// Of the rounds that have ended, only the newest. The rest are older and have
+// mostly been settled already.
+const ENDED_SWEPT = 50;
 const ATTEMPTS = 5;
 const ACTIVE: RoundStatus[] = ["reading", "writing", "planning"];
 type Stage = "reading" | "writing" | "planning";
@@ -524,24 +525,26 @@ export function createJobs(deps: JobDeps) {
   };
 }
 
-// Stops the rounds whose process died and gives back what they never sent.
-// Returns how many it settled.
+// Stops the rounds whose process died and gives back what they never sent,
+// also for finished rounds. Removes repo copies whose round is gone. Returns
+// how many rounds it settled.
 export async function settleStale(store: Store, now = Date.now()) {
   // Settling takes nothing, so no limit matters here.
   const allowance = createAllowance(store, { dailyLimit: 0 });
   let settled = 0;
-  for (const status of [...ACTIVE, "stopped"] as const)
+  for (const status of [...ACTIVE, "stopped", "completed"] as const) {
+    const ended = status === "stopped" || status === "completed";
     for (const round of await store.find(
       "code_rounds",
       { status },
-      status === "stopped" ? STOPPED_SWEPT : 1000,
+      ended ? ENDED_SWEPT : 1000,
     )) {
       const { amount, sent, writerAmount, writerSent } = round.reserved;
-      if (shownStatus(round, now) !== "stopped") continue;
+      if (!ended && shownStatus(round, now) !== "stopped") continue;
       const unsent = amount > sent || writerAmount > writerSent;
-      if (status === "stopped" && !unsent) continue;
+      if (ended && !unsent) continue;
       try {
-        if (status !== "stopped") {
+        if (!ended) {
           const patch = {
             status: "stopped" as const,
             stopReason: "interrupted",
@@ -558,6 +561,15 @@ export async function settleStale(store: Store, now = Date.now()) {
       } catch {
         log("settle_failed", {});
       }
+    }
+  }
+  // They expire within a day, so there are never many.
+  for (const { id } of await store.find("repo_snapshots", {}, 100))
+    try {
+      if (!(await store.get("code_rounds", id)))
+        await store.remove("repo_snapshots", id, {});
+    } catch {
+      log("snapshot_remove_failed", {});
     }
   return settled;
 }

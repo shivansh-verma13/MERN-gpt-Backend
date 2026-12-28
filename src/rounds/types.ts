@@ -62,7 +62,8 @@ export type CodeRound = {
     at: string;
   }[];
   reports: { n: number; claim: number; at: string }[];
-  ratings: { n: number; good: boolean; reason: string | null }[];
+  // `day` is the one whose counts hold the rating.
+  ratings: { n: number; good: boolean; reason: string | null; day?: string }[];
   requestsUsed: number;
   spareLeft: number;
   // What was set aside from the day's shares and how much of it was sent. The

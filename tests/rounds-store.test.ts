@@ -774,7 +774,7 @@ test("a new limit of 0 turns that share off", async () => {
   assert.equal(off.codeDailyLimit, 0);
   assert.equal(off.writerDailyLimit, 0);
   for (const value of ["", "  ", "abc", "-4", "2.5"])
-    assert.equal(limitsFrom({ AI_CODE_DAILY_LIMIT: value }).codeDailyLimit, 12);
+    assert.equal(limitsFrom({ AI_CODE_DAILY_LIMIT: value }).codeDailyLimit, 18);
   assert.equal(
     limitsFrom({
       AI_PRACTICE_DAILY_LIMIT: "abc",
@@ -792,10 +792,10 @@ test("a new limit of 0 turns that share off", async () => {
   assert.equal(await allowance.startRound("a", day, false), "site");
 });
 
-test("daily limits default to 18, 12 and 16, and are read from the settings", () => {
+test("daily limits default to 18, 18 and 16, and are read from the settings", () => {
   assert.deepEqual(limitsFrom({}), {
     globalDailyLimit: 18,
-    codeDailyLimit: 12,
+    codeDailyLimit: 18,
     writerDailyLimit: 16,
     writerBackup: false,
     githubToken: undefined,

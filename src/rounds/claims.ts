@@ -41,7 +41,7 @@ export async function checkClaim(
   model: AgentModel,
   signal: AbortSignal,
 ): Promise<CheckedAnswer> {
-  const options = { requests: CLAIM_REQUESTS };
+  const options = { requests: CLAIM_REQUESTS, resume: true };
   return neverFalse(
     await checkAnswer(round, question, answer, model, signal, options),
   );

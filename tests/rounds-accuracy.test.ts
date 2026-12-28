@@ -11,10 +11,9 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { AgentError, type AgentModel } from "../src/code/agent.js";
-import { checkAnswer, startRound } from "../src/code/interviewer.js";
+import { startRound } from "../src/code/interviewer.js";
 import type { Snapshot } from "../src/code/types.js";
-import { checkClaim, neverFalse } from "../src/rounds/claims.js";
-import { CLAIM_REQUESTS } from "../src/code/interviewer-prompts.js";
+import { checkClaim } from "../src/rounds/claims.js";
 import { removeContacts } from "../src/rounds/redact.js";
 import { kindsFor } from "../src/rounds/types.js";
 import { MARKS_FILE, readCases } from "../scripts/code-lab.js";
@@ -485,33 +484,39 @@ test("a run may send four requests for a claim and two for a person", () => {
   assert.equal(MOST_PER_RUN, 10 * 4 + 4 * 2);
 });
 
-test("a claim is checked as checkClaim checks it", async () => {
-  const round = () => startRound(snapshot("one"));
-  const model: AgentModel = async (request) => verdict(request, "contradicted");
+test("a claim is checked as checkClaim checks it", async (t) => {
+  const systems = new Set<string>();
+  // Searches twice before it answers, which takes three requests.
+  const searching = (request: Request): Reply => {
+    if (planning(request)) return plan(request);
+    systems.add(request.system);
+    return request.messages.length < 5 && !request.mustCall
+      ? reply("search_code", { text: "signIn" })
+      : verdict(request, "contradicted");
+  };
+  const dir = await folder(t);
+  await run(dir, searching);
+  const saved = JSON.parse(await readFile(join(dir, "claim-1.json"), "utf8"));
+  assert.equal(saved.requests, 3);
+
+  const seen = [...systems];
+  systems.clear();
   const { signal } = new AbortController();
-  const answer = data.claims[0].claim;
   const expected = await checkClaim(
-    round(),
+    startRound(snapshot("one")),
     claimQuestion(),
-    answer,
-    model,
+    data.claims[0].claim,
+    async (request) => searching(request),
     signal,
   );
+  assert.deepEqual(seen, [...systems]);
+  assert.deepEqual(saved.claims, expected.claims);
   // It must not take the claim to be true.
   assert.equal(
     claimQuestion().text,
     "This line is on your résumé. What did you build, and what in the code shows it?",
   );
   assert.equal(expected.claims[0].result, "unsettled");
-  const before = await checkAnswer(
-    round(),
-    claimQuestion(),
-    answer,
-    model,
-    signal,
-    { requests: CLAIM_REQUESTS },
-  );
-  assert.deepEqual(neverFalse(before), expected);
 });
 
 test("each question is shown with what the person had given", async (t) => {

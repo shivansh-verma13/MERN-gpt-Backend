@@ -13,7 +13,11 @@ import {
 } from "../src/code/interviewer.js";
 import { checkClaim, neverFalse } from "../src/rounds/claims.js";
 import { checkAnswer } from "../src/code/interviewer.js";
-import { CLAIM_REQUESTS } from "../src/code/interviewer-prompts.js";
+import {
+  CHECK_SYSTEM,
+  CLAIM_REQUESTS,
+  CLAIM_SYSTEM,
+} from "../src/code/interviewer-prompts.js";
 import { coachAnswer } from "../src/rounds/coach.js";
 import { plainQuestions, planQuestions } from "../src/rounds/plan.js";
 import { removeContacts } from "../src/rounds/redact.js";
@@ -1233,6 +1237,28 @@ const QUOTED: [string, string, string, boolean][] = [
   ["a.sql", "-- sends the report out\n", "-- sends the report out", false],
   ["a.html", "<!--\n sends the report\n-->\n", " sends the report", false],
   ["a.vue", "<!-- sends the report -->\n", "<!-- sends the report -->", false],
+  ["a.tf", "// sends the report out\n", "// sends the report out", false],
+  ["a.tf", "/*\n sends the report\n*/\n", " sends the report", false],
+  ["a.ini", "; sends the report out\n", "; sends the report out", false],
+  ["a.cfg", "; sends the report out\n", "; sends the report out", false],
+  ["a.jsonc", "/*\n sends the report\n*/\n", " sends the report", false],
+  ["a.json5", "/*\n sends the report\n*/\n", " sends the report", false],
+  ["a.jsonc", '{ "to": "a//b" }\n', '{ "to": "a//b" }', true],
+  [
+    "a.js",
+    "const has = (x) => /`/.test(x);\n// sends the report\n",
+    "// sends the report",
+    false,
+  ],
+  ["a.tsx", "<code>src/*</code>\nsend(report);\n", "send(report);", true],
+  ["a.jsx", "<p>a/*, b./*, v2/*</p>\nsend(report);\n", "send(report);", true],
+  ["a.tsx", "send(a)/*\n sends the report\n", " sends the report", false],
+  [
+    "a.tsx",
+    "const a/* why\n sends the report */\n",
+    " sends the report */",
+    false,
+  ],
   ["a.zig", "// sends the report out\n", "// sends the report out", false],
   ["a.zig", "  * sends the report out\n", "  * sends the report out", false],
   ["a.zig", "<!-- sends the report -->\n", "<!-- sends the report -->", false],
@@ -1304,5 +1330,85 @@ test("a copy with only a comment does not undo one with working code", async () 
       result.claims.map((c) => [c.result, c.evidence.map((e) => e.quote)]),
       [["supported", ["send(report);"]]],
     );
+  }
+});
+
+test("checkClaim brings the résumé rules to any question", async () => {
+  const round = roundWith([{ path: "a.ts", text: "// sends it\n" }]);
+  const { model, requests } = scripted(
+    ...Array(3).fill(check("a.ts", "// sends it")),
+  );
+  const result = await checkClaim(
+    round,
+    codeQuestion(1),
+    SAID,
+    model,
+    new AbortController().signal,
+  );
+  assert.equal(requests[0].system, CLAIM_SYSTEM);
+  assert.equal(result.claims[0].result, "unsettled");
+});
+
+test("checkAnswer goes by its options, not by the question's id", async () => {
+  const round = roundWith([{ path: "a.ts", text: "// sends it\n" }]);
+  const { model, requests } = scripted(check("a.ts", "// sends it"));
+  const result = await checkAnswer(
+    round,
+    connect(),
+    SAID,
+    model,
+    new AbortController().signal,
+  );
+  assert.equal(requests[0].system, CHECK_SYSTEM);
+  assert.equal(result.claims[0].result, "supported");
+});
+
+const PIECES = ["a / ", "( /", "(/[", "'", '"', "\\'", "`", "/*", "<a/*"];
+const SIZE = 200_000;
+const filled = (piece: string, width: number) =>
+  piece.repeat(Math.ceil(width / piece.length)).slice(0, width);
+
+test("a file of very long lines is read quickly", async () => {
+  const slow: [string, number, number][] = [];
+  for (const path of ["a.js", "a.tsx", "a.py", "a.zig"])
+    for (const piece of PIECES)
+      for (const width of [SIZE, 4_999]) {
+        const lines = Array(Math.ceil(SIZE / width)).fill(filled(piece, width));
+        const text = [...lines, "send(report);", ""].join("\n");
+        // Time on the processor, which other work on the machine leaves alone.
+        const began = process.cpuUsage();
+        await claimed(
+          { [path]: text },
+          ...Array(3).fill(check(path, "send(report);")),
+        );
+        const { user, system } = process.cpuUsage(began);
+        const took = (user + system) / 1000;
+        if (took > 1000) slow.push([path + " " + piece, width, took]);
+      }
+  assert.deepEqual(slow, []);
+});
+
+test("a line too long to read is not working code and opens nothing", async () => {
+  const long = (start: string) => start + " ".repeat(5_000 - start.length + 1);
+  const after = await claimed(
+    { "a.js": `${long("run(); /*")}\nsend(report);\n` },
+    check("a.js", "send(report);"),
+  );
+  assert.equal(after.result.claims[0].result, "supported");
+  const within = await claimed(
+    { "a.js": `/*\n${long("x")}\nsend(report);\n` },
+    check("a.js", "send(report);"),
+  );
+  assert.equal(within.result.claims[0].result, "supported");
+  for (const [width, result] of [
+    [5_000, "supported"],
+    [5_001, "unsettled"],
+  ] as const) {
+    const line = "send(report);".padEnd(width - 1) + ";";
+    const own = await claimed(
+      { "a.js": `${line}\n` },
+      ...Array(3).fill(check("a.js", line)),
+    );
+    assert.equal(own.result.claims[0].result, result);
   }
 });

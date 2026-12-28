@@ -540,7 +540,7 @@ async function checkOne(
     claim,
     model,
     signal,
-    { requests: CLAIM_REQUESTS },
+    { requests: CLAIM_REQUESTS, resume: true },
   );
   return { before, after: neverFalse(before) };
 }

@@ -548,6 +548,8 @@ type Syntax = {
   patterns?: boolean;
   // Whether a long string alone on its line only describes, as in Python.
   docstrings?: boolean;
+  // Whether "/*" may be plain text between tags.
+  jsx?: boolean;
 };
 
 const SLASHES: Syntax = {
@@ -569,6 +571,7 @@ const MARKUP: Syntax = {
 const SCRIPT: Syntax = { ...SLASHES, long: ["`"], patterns: true };
 const DASHES: Syntax = { ...SLASHES, line: ["--"], long: [] };
 const KINDS: [RegExp, Syntax][] = [
+  [/\.[jt]sx$/i, { ...SCRIPT, jsx: true }],
   [
     /(?:^|\/)(?:Dockerfile[^/]*|Makefile|Gemfile|Rakefile|CMakeLists\.txt|requirements[^/]*\.txt)$/i,
     HASH,
@@ -586,7 +589,10 @@ const KINDS: [RegExp, Syntax][] = [
   [/\.pyi?$/i, { ...HASH, long: ['"""', "'''"], docstrings: true }],
   [/\.rb$/i, { ...HASH, block: [["=begin", "=end"]] }],
   [/\.ps1$/i, { ...HASH, block: [["<#", "#>"]] }],
-  [/\.(?:sh|bash|zsh|ya?ml|toml|r|pl|mk|cmake|ini|cfg|env|tf)$/i, HASH],
+  [/\.(?:sh|bash|zsh|ya?ml|toml|r|pl|mk|cmake|env)$/i, HASH],
+  [/\.(?:ini|cfg)$/i, { ...HASH, line: ["#", ";"] }],
+  [/\.tf$/i, { ...HASH, line: ["#", "//"], block: [["/*", "*/"]] }],
+  [/\.(?:jsonc|json5)$/i, { ...SLASHES, long: [] }],
   [/\.sql$/i, DASHES],
   [/\.lua$/i, { ...DASHES, block: [["--[[", "]]"]] }],
   [/\.(?:html?|xml|svg)$/i, MARKUP],
@@ -594,8 +600,11 @@ const KINDS: [RegExp, Syntax][] = [
 const COMMENT_START = /^\s*(?:\/\/|#|\/\*|\*|<!--|--)/;
 const WORD = /[\p{L}\p{N}_]/u;
 // After these a "/" opens a pattern, and does not divide or close a tag.
-const BEFORE_PATTERN = /(?:^|[(,=:[!&|?{;+]|\breturn|\btypeof|\bcase)\s*$/;
-const PATTERN = /\/(?:\\.|\[(?:\\.|[^\]\\])*\]|[^/\\[])+\//y;
+const BEFORE_PATTERN = /(?:^|=>|[(,=:[!&|?{;+]|\breturn|\btypeof|\bcase)\s*$/;
+// Bounded, so that one that never closes is soon given up.
+const PATTERN = /\/(?:\\.|\[(?:\\.|[^\]\\]){0,200}\]|[^/\\[]){1,500}\//y;
+// A longer line is made by a tool, and is not read.
+const MAX_SCANNED = 5_000;
 
 // Where a string closes, at or after `from`, passing over escaped marks.
 function closing(line: string, mark: string, from: number) {
@@ -606,19 +615,44 @@ function closing(line: string, mark: string, from: number) {
   return -1;
 }
 
+// Whether a "/" at `at` may open a pattern. Only the few characters before it
+// are looked at, so that a long line is read once.
+function mayBePattern(line: string, at: number) {
+  let end = at;
+  while (end && /\s/.test(line[end - 1])) end--;
+  return BEFORE_PATTERN.test(line.slice(Math.max(0, end - 8), end));
+}
+
 // For each line, whether anything on it is more than a comment or blank.
 function codeLines(path: string, text: string): boolean[] {
   const lines = text.split("\n").map((line) => line.replace(/\r$/, ""));
   const syntax = KINDS.find(([kind]) => kind.test(path))?.[1];
   if (!syntax)
-    return lines.map((line) => WORD.test(line) && !COMMENT_START.test(line));
+    return lines.map(
+      (line) =>
+        line.length <= MAX_SCANNED &&
+        WORD.test(line) &&
+        !COMMENT_START.test(line),
+    );
 
   // What an earlier line left open.
   let comment: string | null = null;
   let string: { mark: string; says: boolean } | null = null;
-  return lines.map((line) => {
+  const lastClose = lines.reduce(
+    (last, line, i) => (line.includes("*/") ? i : last),
+    -1,
+  );
+  return lines.map((line, index) => {
+    if (line.length > MAX_SCANNED) {
+      comment = null;
+      string = null;
+      return false;
+    }
     let code = false;
     let at = 0;
+    const closes = line.lastIndexOf("*/");
+    // Quote marks that nothing on the rest of the line closes.
+    const unclosed = new Set<string>();
     while (at < line.length) {
       if (comment) {
         const end = line.indexOf(comment, at);
@@ -639,7 +673,14 @@ function codeLines(path: string, text: string): boolean[] {
       const here = (mark: string) => line.startsWith(mark, at);
       // Before the line comments, as "--[[" begins like one.
       const block = syntax.block.find(([open]) => here(open));
-      if (block) {
+      // Between tags, "src/*" is a path, unless something does close it.
+      const text =
+        syntax.jsx &&
+        block?.[0] === "/*" &&
+        /[\p{L}\p{N}/.]/u.test(line[at - 1] ?? "") &&
+        lastClose <= index &&
+        closes < at + 2;
+      if (block && !text) {
         comment = block[1];
         at += block[0].length;
         continue;
@@ -662,19 +703,20 @@ function codeLines(path: string, text: string): boolean[] {
       }
       const char = line[at];
       // A mark that nothing closes is an apostrophe in text, not a string.
-      if (syntax.quotes.includes(char)) {
+      if (syntax.quotes.includes(char) && !unclosed.has(char)) {
         const end = closing(line, char, at + 1);
         if (end !== -1) {
           if (WORD.test(line.slice(at + 1, end))) code = true;
           at = end + 1;
           continue;
         }
+        unclosed.add(char);
       }
       if (
         syntax.patterns &&
         char === "/" &&
         line[at + 1] !== ">" &&
-        BEFORE_PATTERN.test(line.slice(0, at))
+        mayBePattern(line, at)
       ) {
         PATTERN.lastIndex = at;
         if (PATTERN.test(line)) {
@@ -890,14 +932,12 @@ export async function checkAnswer(
   answer: string,
   model: AgentModel,
   signal: AbortSignal,
-  options: { requests?: number } = {},
+  options: { requests?: number; resume?: boolean } = {},
 ): Promise<CheckedAnswer> {
   const { budget } = round;
-  // The connecting question asks about a line of a résumé. Only lines of
-  // working code back such a claim.
-  const resume = question.id === "connect";
+  // For a claim from a résumé, which only lines of working code back.
+  const { requests = CHECK_REQUESTS, resume = false } = options;
   const works = resume ? workingCode(round.snapshot) : undefined;
-  const { requests = CHECK_REQUESTS } = options;
   const said = readAnswer(answer);
   const tools = createTools(round.snapshot, round.ledger);
   const last = Math.min(budget.used + requests, budget.limit);

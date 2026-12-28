@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { gunzipSync, gzipSync } from "node:zlib";
-import { AgentError, type AgentModel } from "../code/agent.js";
-import { fetchSnapshot } from "../code/github.js";
+import { AgentError } from "../code/agent.js";
+import type { fetchSnapshot } from "../code/github.js";
 import {
   readRepo,
   startRound,
@@ -11,16 +10,27 @@ import {
 import { RepoError, type Snapshot } from "../code/types.js";
 import type { Store } from "../types.js";
 import { createAllowance } from "./allowance.js";
-import { counted, isBusy, patient } from "./models.js";
+import { patient } from "./models.js";
 import { planQuestions } from "./plan.js";
+import { createRepos, realClock, type Clock, type Timer } from "./repos.js";
+import {
+  countSend,
+  metered,
+  setAside,
+  Stop,
+  Superseded,
+  unlessAborted,
+  type NamedModel,
+  type Share,
+} from "./sending.js";
 import { kindsFor, type CodeRound, type RoundStatus } from "./types.js";
+
+export type { Clock, NamedModel };
 
 export const STALE_MS = 90_000,
   BEAT_MS = 20_000,
   MAX_JOB_MS = 300_000;
-const GITHUB_MS = 60_000;
 const BUSY_WAITS = [5000, 15_000];
-const SNAPSHOT_MS = 86_400_000;
 const SWEEP_MS = 120_000;
 // The rest are older and have mostly been settled already.
 const STOPPED_SWEPT = 50;
@@ -42,20 +52,6 @@ const REFUSED = [
 // And a round with no requests left for its answers can't get any back.
 export const FINAL: readonly string[] = [...REFUSED, "budget"];
 
-export type Clock = {
-  now(): number;
-  // Returns a way to call it off.
-  after(ms: number, run: () => void): () => void;
-};
-const realClock: Clock = {
-  now: Date.now,
-  after(ms, run) {
-    const timer = setTimeout(run, ms);
-    return () => clearTimeout(timer);
-  },
-};
-
-export type NamedModel = { name: string; model: AgentModel };
 export type JobEvent = { roundId: string } & (
   | { type: "sent" | "busy" | "backup"; model: string }
   | { type: "step"; step: Stage; ms: number; result: string }
@@ -74,18 +70,11 @@ export type JobDeps = {
   };
   githubToken?: string;
   fetchSnapshot?: typeof fetchSnapshot;
+  // Given when the answers download through it too.
+  repos?: ReturnType<typeof createRepos>;
   clock?: Clock;
   onEvent?: (event: JobEvent) => void;
 };
-
-// Why a job ends early, as the round records it.
-class Stop extends Error {
-  constructor(public reason: string) {
-    super(reason);
-  }
-}
-// The round is gone, or is no longer this job's to work on.
-class Superseded extends Error {}
 
 export function shownStatus(round: CodeRound, now: number): RoundStatus {
   return ACTIVE.includes(round.status) &&
@@ -109,34 +98,26 @@ function reasonFor(error: unknown, writing: boolean) {
   }[error.code];
 }
 
-// Resolves or rejects with the promise, or rejects as soon as the signal does.
-function unlessAborted<T>(promise: Promise<T>, signal: AbortSignal) {
-  return new Promise<T>((resolve, reject) => {
-    const aborted = () => reject(signal.reason);
-    // The promise is always followed, so that a late failure is not unhandled.
-    promise
-      .then(resolve, reject)
-      .finally(() => signal.removeEventListener("abort", aborted));
-    if (signal.aborted) return aborted();
-    signal.addEventListener("abort", aborted, { once: true });
-  });
-}
-
 export function createJobs(deps: JobDeps) {
   const {
     store,
     allowance,
     models,
     githubToken,
-    fetchSnapshot: download = fetchSnapshot,
     clock = realClock,
     onEvent,
   } = deps;
+  const snapshotFor =
+    deps.repos ??
+    createRepos({
+      store,
+      githubToken,
+      fetchSnapshot: deps.fetchSnapshot,
+      clock,
+    });
   // `retry` is set while a retry has not yet saved the round.
   type Job = { done: Promise<void>; retry: Promise<void> | null };
   const running = new Map<string, Job>();
-  // Settles when the last download asked for has ended.
-  let downloads: Promise<unknown> = Promise.resolve();
 
   const emit = (event: JobEvent) => {
     try {
@@ -146,81 +127,6 @@ export function createJobs(deps: JobDeps) {
     }
   };
   const at = () => new Date(clock.now()).toISOString();
-
-  // A job's own time, which stands still while it waits its turn to download.
-  type Timer = { pause(): void; resume(): void };
-
-  async function oneDownload<T>(
-    signal: AbortSignal,
-    timer: Timer,
-    step: () => Promise<T>,
-  ) {
-    const before = downloads;
-    const mine = (async () => {
-      timer.pause();
-      try {
-        await unlessAborted(before, signal);
-      } finally {
-        timer.resume();
-      }
-      return step();
-    })();
-    // A job that leaves the queue early must not let the next one past.
-    // Its results are dropped, or each link would keep every repo before it.
-    downloads = Promise.allSettled([before, mine]).then(() => {});
-    return mine;
-  }
-
-  // The saved text of the round's repo, or the same commit fetched again.
-  async function snapshotFor(
-    row: CodeRound,
-    signal: AbortSignal,
-    timer: Timer,
-  ): Promise<Snapshot> {
-    const saved = await store.get("repo_snapshots", row.id);
-    // An expired one may not have been swept away yet.
-    if (saved && new Date(saved.expiresAt).getTime() > clock.now())
-      return JSON.parse(
-        gunzipSync(Buffer.from(saved.data, "base64")).toString(),
-      );
-    const { owner, name, sha, folder } = row.repo!;
-    const address = sha
-      ? [
-          `https://github.com/${owner}/${name}/tree/${sha}`,
-          ...(folder ? folder.split("/").map(encodeURIComponent) : []),
-        ].join("/")
-      : row.input.repo;
-    const snapshot = await oneDownload(signal, timer, async () => {
-      const limit = new AbortController();
-      const cancel = clock.after(GITHUB_MS, () =>
-        limit.abort(new Stop("github_unavailable")),
-      );
-      try {
-        const either = AbortSignal.any([signal, limit.signal]);
-        // The queue is freed even by a download that ignores this.
-        return await unlessAborted(
-          download(address, { token: githubToken, signal: either }),
-          either,
-        );
-      } finally {
-        cancel();
-      }
-    });
-    const value = {
-      ownerId: row.ownerId,
-      data: gzipSync(JSON.stringify(snapshot)).toString("base64"),
-      expiresAt: new Date(clock.now() + SNAPSHOT_MS),
-    };
-    // Update first: an expired row still there would refuse an insert.
-    if (!(await store.update("repo_snapshots", row.id, {}, value)))
-      await store.insert("repo_snapshots", { id: row.id, ...value });
-    // Deleted while this was on its way, so none of its text is kept.
-    if (!(await store.get("code_rounds", row.id))) {
-      await store.remove("repo_snapshots", row.id, {});
-      throw new Superseded();
-    }
-    return snapshot;
-  }
 
   async function work(id: string, again: boolean, saved: () => void) {
     const found = await store.get("code_rounds", id);
@@ -299,9 +205,6 @@ export function createJobs(deps: JobDeps) {
     let questions = row.questions;
     let stage: Stage = "planning";
     const writing = () => stage === "writing";
-    // Set by a reply that uses up a request, which a busy one does not.
-    let answered = false;
-
     // One write at a time, or the job would race against itself.
     let tail: Promise<unknown> = Promise.resolve();
     const inTurn = <T>(step: () => Promise<T>) => {
@@ -331,109 +234,47 @@ export function createJobs(deps: JobDeps) {
       });
 
     // Sets aside all that the round may still send, its answers included, so that
-    // a person is not cut off between questions. On a new day what was left of
-    // the old one is replaced. `next` is the share of the request about to go.
-    async function reserve(next: "main" | "writer" | null) {
-      const day = at().slice(0, 10);
-      const { amount, sent, writerAmount, writerSent, ...held } = row.reserved;
+    // a person is not cut off between questions. `next` is the share of the
+    // request about to go.
+    function reserve(next: Share | null) {
       // The request about to go is in budget.used already. A writer's one needs
       // a main request too if the backup has to stand in for it.
       const coming =
         next === "main" || (next === "writer" && models.backup) ? 1 : 0;
       const main = round.budget.limit - round.budget.used + coming;
       const writer = next === "writer" || stage === "reading" ? 1 : 0;
-      const same = held.day === day;
-      const more = (need: number, left: number) =>
-        Math.max(0, same ? need - left : need);
-      const asked = {
-        main: more(main, amount - sent),
-        writer: more(writer, writerAmount - writerSent),
-      };
-      let result = await allowance.reserveMore(row, day, asked);
       // The reading can go on: the backup will do the writing.
-      if (result === "writer" && next === "main" && models.backup)
-        result = await allowance.reserveMore(row, day, {
-          ...asked,
-          writer: 0,
-        });
-      if (result !== "ok") throw new Stop(`${result}_limit`);
+      return setAside(
+        allowance,
+        row,
+        at().slice(0, 10),
+        { main, writer },
+        next === "main" && models.backup !== null,
+      );
     }
 
-    // Counts one request on the round before it goes out, and never lets one go
-    // that is not set aside.
-    const countSend = (share: "main" | "writer") =>
-      inTurn(async () => {
-        const [amountKey, sentKey] =
-          share === "main"
-            ? (["amount", "sent"] as const)
-            : (["writerAmount", "writerSent"] as const);
-        let lost = false;
-        for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
-          signal.throwIfAborted();
-          stillOurs();
-          const { reserved } = row;
-          if (reserved[sentKey] >= reserved[amountKey]) {
-            // Someone else took it back, so it is not this job's to renew.
-            if (lost) throw drop();
-            await reserve(share);
-            continue;
-          }
-          const counting = {
-            ...state(),
-            reserved: { ...reserved, [sentKey]: reserved[sentKey] + 1 },
-          };
-          if (!(await tryWrite(counting))) {
-            lost = true;
-            continue;
-          }
-          if (!signal.aborted) return;
-          // Called off while it was being saved, so it will not go out.
-          await tryWrite({
-            reserved: { ...row.reserved, [sentKey]: reserved[sentKey] },
-          });
-          signal.throwIfAborted();
-        }
-        throw new Error("The round kept changing.");
-      });
-
-    const sending = (
-      { name, model }: NamedModel,
-      share: "main" | "writer",
-      backup = false,
-    ): AgentModel => {
-      const noted: AgentModel = async (request) => {
-        try {
-          // The job ends even if the model ignores being called off.
-          const reply = await unlessAborted(model(request), request.signal);
-          answered = true;
-          return reply;
-        } catch (error) {
-          if (isBusy(error)) {
-            (error as AgentError).model ??= name;
-            emit({ roundId: id, type: "busy", model: name });
-          } else answered = true;
-          throw error;
-        }
-      };
-      return counted(noted, async () => {
-        await countSend(share);
-        emit({ roundId: id, type: "sent", model: name });
-        if (backup) emit({ roundId: id, type: "backup", model: name });
-      });
-    };
-    // A request that was never sent, or met only busy replies, is not one of
-    // the round's 12.
-    const perRequest =
-      (model: AgentModel): AgentModel =>
-      async (request) => {
-        answered = false;
-        try {
-          return await model(request);
-        } catch (error) {
-          if (!answered) round.budget.used -= 1;
-          throw error;
-        }
-      };
+    const meter = metered(round.budget, {
+      onSend: (share) =>
+        inTurn(() =>
+          countSend({
+            share,
+            row,
+            signal,
+            check: stillOurs,
+            short: (left) => left <= 0,
+            reserve,
+            state,
+            write: tryWrite,
+            drop,
+          }),
+        ),
+      onSent(model, backup) {
+        emit({ roundId: id, type: "sent", model });
+        if (backup) emit({ roundId: id, type: "backup", model });
+      },
+      onBusy: (model) => emit({ roundId: id, type: "busy", model }),
+    });
+    const { sending, perRequest } = meter;
 
     const sleep = (ms: number) => {
       let cancel = () => {};

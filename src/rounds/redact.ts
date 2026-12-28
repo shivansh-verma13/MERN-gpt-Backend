@@ -42,7 +42,7 @@ const MONEY = /(?:[₹$€£¥]|\b(?:rs|inr|usd|eur|gbp)\b\.?)\s*$/i;
 // What a number counts: in lower case, one space after it on the same line.
 const COUNTED =
   /^\+? (?:(?:daily|monthly|active|unique|new|total|paying|registered) )?(?:users|rows|events|requests|records|customers|downloads|visitors|views|orders|transactions|patients|students|members|installs|clicks|lines|files|items|documents|subscribers|followers|sales|units|tickets|queries|hits|impressions|sessions|devices|products|accounts)\b/;
-// Numbers listed as IDs are not phone numbers either.
+// What is listed as IDs may not be a phone number either.
 const IDS = /\bIDs\b[\s:#]*$/;
 
 // A count can only be told from a phone number that is not laid out as usual: a
@@ -52,6 +52,9 @@ const mayBeCount = (text: string) => {
   const digits = text.replace(/\D/g, "");
   return text.startsWith("+") ? digits.length < 10 : /^[1-5]\d{9}$/.test(text);
 };
+
+// Such as "75000-99999", with ends too even to be a phone number.
+const isRange = (text: string) => /^\d{3}00[-\u2013]\d{3}(?:00|99)$/.test(text);
 
 // Only the usual ways of writing a phone number, so that dates, year ranges,
 // amounts and versions stay.
@@ -107,7 +110,7 @@ function removePhones(run: string, offset: number, all: string) {
         /^(?:[\p{L}\p{N}_%]|:\p{N})/u.test(after) ||
         (text.includes(".") && /^\.\d/.test(after)) ||
         (mayBeCount(text) && COUNTED.test(after)) ||
-        IDS.test(before) ||
+        (IDS.test(before) && (mayBeCount(text) || isRange(text))) ||
         !isPhone(text, before)
       )
         continue;

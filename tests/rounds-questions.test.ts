@@ -251,6 +251,21 @@ test("a phone number is removed whatever word follows it", () => {
     assert.equal(removeContacts(given), clean, given);
 });
 
+test('a phone number is removed even after "IDs"', () => {
+  for (const [given, clean] of [
+    ["Contact IDs 98765 43210", "Contact IDs [removed]"],
+    ["IDs 9876543210", "IDs [removed]"],
+    ["IDs: 98765-43210", "IDs: [removed]"],
+    ["IDs 91234-56789", "IDs [removed]"],
+    ["IDs 555-123-4567", "IDs [removed]"],
+    ["IDs +91 98765 43210", "IDs [removed]"],
+    ["IDs 09876543210", "IDs [removed]"],
+  ])
+    assert.equal(removeContacts(given), clean, given);
+  for (const kept of ["Order IDs 75000-99999", "Order IDs: 1234567890"])
+    assert.equal(removeContacts(kept), kept);
+});
+
 test("removeContacts run twice changes nothing more", () => {
   const once = removeContacts(resume);
   assert.equal(removeContacts(once), once);

@@ -1,10 +1,12 @@
-import { test, type TestContext } from "node:test";
+import { after, test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { gunzipSync } from "node:zlib";
 import { AgentError, type AgentModel } from "../src/code/agent.js";
 import { RepoError, type RepoErrorCode } from "../src/code/types.js";
 import type { fetchSnapshot } from "../src/code/github.js";
-import { JsonStore } from "../src/store.js";
+import { MongoMemoryServer } from "mongodb-memory-server";
+import { JsonStore, MongoStore } from "../src/store.js";
+import type { Store } from "../src/types.js";
 import { createAllowance } from "../src/rounds/allowance.js";
 import {
   BEAT_MS,
@@ -34,10 +36,53 @@ const snapshot = {
   complete: true,
 };
 
+// Database calls still on their way, which a fake clock has to wait for.
+let pending = 0;
 const flush = async () => {
-  for (let i = 0; i < 25; i++)
-    await new Promise((resolve) => setImmediate(resolve));
+  for (;;) {
+    for (let i = 0; i < 25; i++)
+      await new Promise((resolve) => setImmediate(resolve));
+    if (!pending) return;
+    await new Promise((resolve) => setTimeout(resolve, 2));
+  }
 };
+
+let server: MongoMemoryServer | undefined;
+const opened: Store[] = [];
+let databases = 0;
+after(async () => {
+  for (const store of opened) await store.close();
+  await server?.stop();
+});
+async function mongo(): Promise<Store> {
+  server ??= await MongoMemoryServer.create({
+    binary: { version: "7.0.14" },
+  });
+  const store = await new MongoStore(
+    server.getUri(),
+    `jobs_${++databases}`,
+  ).init();
+  await store.migrate();
+  opened.push(store);
+  return new Proxy<Store>(store, {
+    get(target, name) {
+      const method = Reflect.get(target, name) as (
+        ...args: unknown[]
+      ) => Promise<unknown>;
+      // Otherwise `await` would take the store for a promise.
+      if (!method) return method;
+      return (...args: unknown[]) => {
+        pending += 1;
+        return method.apply(target, args).finally(() => (pending -= 1));
+      };
+    },
+  });
+}
+const json = async (): Promise<Store> => new JsonStore().init();
+const stores = [
+  ["JsonStore", json],
+  ["MongoStore", mongo],
+] as const;
 
 // Time passes only when a test says so.
 function fakeClock(start = START) {
@@ -150,12 +195,13 @@ type Setup = {
   limits?: Partial<Parameters<typeof createAllowance>[1]>;
   token?: string;
   record?: (event: JobEvent) => void;
+  open?: () => Promise<Store>;
 };
 
 async function setup(t: TestContext, options: Setup = {}) {
   const logs: string[] = [];
   t.mock.method(console, "log", (line: string) => void logs.push(line));
-  const store = await new JsonStore().init();
+  const store = await (options.open ?? json)();
   const allowance = createAllowance(store, {
     dailyLimit: 10,
     globalDailyLimit: 18,
@@ -234,6 +280,8 @@ async function setup(t: TestContext, options: Setup = {}) {
         writerSent: 0,
       },
       integrity: [],
+      jobId: null,
+      startDay: DAY,
       version: 0,
       createdAt: new Date(time.clock.now()).toISOString(),
       updatedAt: new Date(time.clock.now()).toISOString(),
@@ -1165,6 +1213,7 @@ for (const [when, wait] of [
     const row = await s.get(id);
     assert.equal(row.status, "ready");
     assert.equal(left(row), 12 - row.requestsUsed);
+    assert.ok(left(row) >= row.questions.length);
   });
 
 test("a retried round without code is ready with enough for its answers", async (t) => {
@@ -1182,6 +1231,7 @@ test("a retried round without code is ready with enough for its answers", async 
   const row = await s.get(id);
   assert.equal(row.status, "ready");
   assert.equal(left(row), 5 - row.requestsUsed);
+  assert.ok(left(row) >= row.questions.length);
   assert.deepEqual(await s.totals(), { ...none, account: 5, practice: 5 });
 });
 
@@ -1201,6 +1251,7 @@ test("a retry whose writer is backed up still has enough for its answers", async
   const row = await s.get(id);
   assert.equal(row.status, "ready");
   assert.ok(left(row) >= 12 - row.requestsUsed);
+  assert.ok(left(row) >= row.questions.length);
 });
 
 test("a writer's share that is full goes to the backup", async (t) => {
@@ -1242,6 +1293,7 @@ test("a retried reading goes on to the backup when the writer's share is full", 
   assert.equal(s.writer.calls.length, 0);
   assert.equal(s.backup?.calls.length, 1);
   assert.ok(left(row) >= 12 - row.requestsUsed);
+  assert.ok(left(row) >= row.questions.length);
 });
 
 test("a ready round is left alone by the settling of stale rounds", async (t) => {
@@ -1290,4 +1342,614 @@ test("each quote refused in the writing is reported", async (t) => {
   await s.run(id);
   assert.equal((await s.get(id)).status, "ready");
   assert.equal(s.events.filter((e) => e.type === "refused_quote").length, 1);
+});
+
+// Held until the test lets go, and deaf to the abort.
+function held() {
+  let resolve!: (value: Reply) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<Reply>((ok, no) => {
+    resolve = ok;
+    reject = no;
+  });
+  return { promise, resolve, reject };
+}
+const quota = () => new AgentError("quota", "full");
+
+for (const [name, open] of stores) {
+  test(`${name}: two retries in two processes ask the writer once`, async (t) => {
+    let fail = true;
+    const s = await setup(t, {
+      open,
+      writer: () => {
+        if (fail) throw quota();
+        return writing();
+      },
+    });
+    const id = await s.add();
+    await s.run(id);
+    fail = false;
+    const other = fakeClock(s.time.clock.now());
+    const second = s.jobsOn(other.clock);
+    // Neither goes on until both have read the stopped round.
+    const get = s.store.get.bind(s.store);
+    let arrived = 0;
+    let open_!: () => void;
+    const both = new Promise<void>((resolve) => (open_ = resolve));
+    t.mock.method(s.store, "get", async (...args: Parameters<typeof get>) => {
+      const row = structuredClone(await get(...args));
+      if (args[0] === "code_rounds" && arrived < 2) {
+        if (++arrived === 2) open_();
+        await both;
+      }
+      return row;
+    });
+    await Promise.all([s.jobs.retry(id), second.retry(id)]);
+    await Promise.all([s.time.advance(30_000), other.advance(30_000)]);
+    await s.jobs.idle();
+    await second.idle();
+    assert.equal(s.writer.calls.length, 2);
+    assert.equal(s.reader.calls.length, 2);
+    assert.equal((await s.get(id)).status, "ready");
+    assert.equal((await s.totals()).writer, 2);
+  });
+
+  test(`${name}: an old job that wakes after a retry elsewhere changes and settles nothing`, async (t) => {
+    const old = held();
+    const next = held();
+    const s = await setup(t, {
+      open,
+      writer: (_, call) => (call === 1 ? old.promise : next.promise),
+    });
+    const id = await s.add();
+    s.jobs.start(id);
+    await flush();
+    const other = fakeClock(START + STALE_MS + 1000);
+    const second = s.jobsOn(other.clock);
+    await second.retry(id);
+    await other.advance(1000);
+    const taken = await s.get(id);
+    const totals = await s.totals();
+    // The old one fails, which would have it settle and save "stopped".
+    old.reject(quota());
+    await s.jobs.idle();
+    assert.deepEqual(await s.get(id), taken);
+    assert.deepEqual(await s.totals(), totals);
+    assert.deepEqual(reasons(s.events), []);
+    next.resolve(writing());
+    await other.advance(1000);
+    await second.idle();
+    assert.equal((await s.get(id)).status, "ready");
+  });
+
+  test(`${name}: an old job that beats after a retry elsewhere sends nothing more`, async (t) => {
+    const next = held();
+    const s = await setup(t, {
+      open,
+      writer: ({ signal }, call) =>
+        call === 1
+          ? new Promise<Reply>((_, reject) => {
+              signal.addEventListener("abort", () => reject(signal.reason));
+            })
+          : next.promise,
+    });
+    const id = await s.add();
+    s.jobs.start(id);
+    await flush();
+    const other = fakeClock(START + STALE_MS + 1000);
+    const second = s.jobsOn(other.clock);
+    await second.retry(id);
+    await other.advance(1000);
+    const taken = await s.get(id);
+    await s.time.advance(BEAT_MS);
+    await s.jobs.idle();
+    assert.deepEqual(await s.get(id), taken);
+    assert.equal(s.time.timers.size, 0);
+    next.resolve(writing());
+    await second.idle();
+  });
+
+  test(`${name}: settling stale rounds leaves one that was retried after it was read`, async (t) => {
+    const next = held();
+    let fail = true;
+    const s = await setup(t, {
+      open,
+      writer: () => {
+        if (fail) throw quota();
+        return next.promise;
+      },
+    });
+    const id = await s.add();
+    await s.run(id);
+    // As if the stop's own settling had failed.
+    await s.store.update(
+      "code_rounds",
+      id,
+      {},
+      {
+        reserved: { ...(await s.get(id)).reserved, amount: 5 },
+      },
+    );
+    fail = false;
+    const find = s.store.find.bind(s.store);
+    let raced = false;
+    t.mock.method(s.store, "find", async (...args: Parameters<typeof find>) => {
+      const rows = await find(...args);
+      if (!raced && (args[1] as Partial<CodeRound>).status === "stopped") {
+        raced = true;
+        await s.jobs.retry(id);
+        // On until the retried job has set aside and sent its request.
+        while (s.writer.calls.length < 2)
+          await new Promise((resolve) => setTimeout(resolve, 2));
+      }
+      return rows;
+    });
+    assert.equal(await settleStale(s.store, s.time.clock.now()), 0);
+    assert.equal(raced, true);
+    assert.equal((await s.get(id)).status, "writing");
+    assert.ok(left(await s.get(id)) > 0);
+    next.resolve(writing());
+    await s.time.advance(1000);
+    await s.jobs.idle();
+    assert.equal((await s.get(id)).status, "ready");
+  });
+}
+
+test("a start leaves a round that a job has claimed", async (t) => {
+  const s = await setup(t);
+  const id = await s.add();
+  await s.store.update("code_rounds", id, {}, { jobId: "another" });
+  await s.run(id);
+  assert.equal(s.fetched.length, 0);
+  assert.equal((await s.get(id)).version, 0);
+});
+
+test("a round that died just before the start is settled within 4 minutes", async (t) => {
+  const s = await setup(t, { writer: hang });
+  const id = await s.add();
+  s.jobs.start(id);
+  await flush();
+  const server = fakeClock(START + 15_000);
+  settleStaleInBackground(s.store, server.clock);
+  await server.advance(0);
+  assert.equal((await s.get(id)).status, "writing");
+  await server.advance(240_000);
+  assert.equal((await s.get(id)).stopReason, "interrupted");
+  assert.equal(left(await s.get(id)), 0);
+});
+
+test("settling stale rounds never overlaps itself and survives an error", async (t) => {
+  const s = await setup(t);
+  const find = s.store.find.bind(s.store);
+  let calls = 0;
+  let release!: () => void;
+  t.mock.method(s.store, "find", async (...args: Parameters<typeof find>) => {
+    calls += 1;
+    if (calls === 1) throw new Error("store down");
+    if (calls === 2) await new Promise<void>((resolve) => (release = resolve));
+    return find(...args);
+  });
+  const server = fakeClock();
+  settleStaleInBackground(s.store, server.clock);
+  await server.advance(120_000);
+  assert.equal(calls, 2);
+  await server.advance(600_000);
+  assert.equal(calls, 2);
+  release();
+  await server.advance(0);
+  const after_ = calls;
+  await server.advance(120_000);
+  assert.ok(calls > after_);
+});
+
+test("the timer for stale rounds does not keep the process alive", async (t) => {
+  const s = await setup(t);
+  let unrefs = 0;
+  const waits: number[] = [];
+  t.mock.method(globalThis, "setTimeout", (_: () => void, ms: number) => {
+    waits.push(ms);
+    return { unref: () => (unrefs += 1) };
+  });
+  settleStaleInBackground(s.store);
+  for (let i = 0; i < 50; i++)
+    await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(waits, [120_000]);
+  assert.equal(unrefs, 1);
+});
+
+test("a retry without room for every answer stops with budget and sends nothing", async (t) => {
+  let fail = true;
+  const s = await setup(t, {
+    writer: () => {
+      if (fail) throw quota();
+      return writing();
+    },
+  });
+  const id = await s.add();
+  await s.run(id);
+  fail = false;
+  // Writing and planning, and three answers, do not fit into 4.
+  await s.store.update("code_rounds", id, {}, { requestsUsed: 8 });
+  await s.run(id, s.jobs.retry(id));
+  const row = await s.get(id);
+  assert.equal(row.status, "stopped");
+  assert.equal(row.stopReason, "budget");
+  assert.equal(row.requestsUsed, 8);
+  assert.equal(left(row), 0);
+  assert.equal(s.writer.calls.length, 1);
+  assert.deepEqual(await s.totals(), {
+    ...none,
+    codeRound: 1,
+    code: 1,
+    writer: 1,
+  });
+  await s.run(id, s.jobs.retry(id));
+  assert.deepEqual(await s.get(id), row);
+});
+
+test("a round is not ready without a request for each of its answers", async (t) => {
+  const s = await setup(t);
+  const id = await s.add();
+  await s.store.update("code_rounds", id, {}, { requestsUsed: 6 });
+  await s.run(id);
+  assert.equal((await s.get(id)).status, "ready");
+  const other = await s.add("owner-2");
+  await s.store.update("code_rounds", other, {}, { requestsUsed: 7 });
+  await s.run(other);
+  const row = await s.get(other);
+  assert.equal(row.status, "stopped");
+  assert.equal(row.stopReason, "budget");
+  assert.equal(left(row), 0);
+  assert.equal((await s.totals("owner-2")).codeRound, 1);
+});
+
+test("a day's round goes back to the day it was started on", async (t) => {
+  let gone = false;
+  const s = await setup(t, {
+    fetch: async () => {
+      if (gone) throw new RepoError("not_found", "gone");
+      return structuredClone(snapshot);
+    },
+    writer: () => {
+      throw quota();
+    },
+  });
+  const id = await s.add();
+  await s.run(id);
+  // A retry on the next day moves what is set aside to that day.
+  await s.time.advance(86_400_000);
+  await s.run(id, s.jobs.retry(id));
+  const next = "2026-10-05";
+  assert.equal((await s.get(id)).reserved.day, next);
+  assert.equal(await s.allowance.startRound("owner-1", next, true), "ok");
+  // The saved text has expired, and the repo is no longer there.
+  await s.time.advance(86_400_000);
+  gone = true;
+  await s.run(id, s.jobs.retry(id));
+  assert.equal((await s.get(id)).stopReason, "not_found");
+  assert.equal((await s.totals()).codeRound, 0);
+  assert.equal((await s.totals("owner-1", next)).codeRound, 1);
+});
+
+test("retry says so when this process still has the round's old job", async (t) => {
+  const old = held();
+  const s = await setup(t, { writer: () => old.promise });
+  const id = await s.add();
+  s.jobs.start(id);
+  await flush();
+  await settleStale(s.store, START + STALE_MS + 1);
+  await assert.rejects(s.jobs.retry(id), /has not ended/);
+  old.resolve(writing());
+  await s.jobs.idle();
+});
+
+test("a model that ignores the abort does not keep a job alive", async (t) => {
+  const s = await setup(t, { writer: hang });
+  const id = await s.add();
+  s.jobs.start(id);
+  await s.time.advance(MAX_JOB_MS);
+  await s.jobs.idle();
+  assert.equal((await s.get(id)).stopReason, "too_slow");
+});
+
+test("a download that ignores the abort frees the queue after 60 seconds", async (t) => {
+  let downloads = 0;
+  const s = await setup(t, {
+    fetch: () =>
+      ++downloads === 1
+        ? new Promise(() => {})
+        : Promise.resolve(structuredClone(snapshot)),
+  });
+  const first = await s.add("a");
+  const second = await s.add("b");
+  s.jobs.start(first);
+  s.jobs.start(second);
+  await s.time.advance(60_000);
+  await s.jobs.idle();
+  assert.equal((await s.get(first)).stopReason, "github_unavailable");
+  assert.equal((await s.get(second)).status, "ready");
+});
+
+test("waiting for a download does not count towards a job's time", async (t) => {
+  const late: { time?: ReturnType<typeof fakeClock> } = {};
+  const s = await setup(t, {
+    fetch: () =>
+      new Promise((resolve) => {
+        late.time!.clock.after(55_000, () =>
+          resolve(structuredClone(snapshot)),
+        );
+      }),
+  });
+  late.time = s.time;
+  const ids = [];
+  for (const owner of ["a", "b", "c", "d", "e", "f"])
+    ids.push(await s.add(owner));
+  for (const id of ids) s.jobs.start(id);
+  await s.time.advance(400_000);
+  await s.jobs.idle();
+  for (const id of ids) assert.equal((await s.get(id)).status, "ready");
+});
+
+test("a round deleted during a download leaves no repo text", async (t) => {
+  const late: { time?: ReturnType<typeof fakeClock> } = {};
+  const s = await setup(t, {
+    fetch: () =>
+      new Promise((resolve) => {
+        late.time!.clock.after(5000, () => resolve(structuredClone(snapshot)));
+      }),
+  });
+  late.time = s.time;
+  const id = await s.add();
+  s.jobs.start(id);
+  await s.time.advance(1000);
+  await s.store.remove("code_rounds", id, {});
+  await s.time.advance(10_000);
+  await s.jobs.idle();
+  assert.equal(await s.store.get("repo_snapshots", id), null);
+});
+
+test("a round deleted while its repo text is saved leaves none of it", async (t) => {
+  const s = await setup(t);
+  const id = await s.add();
+  const insert = s.store.insert.bind(s.store);
+  t.mock.method(
+    s.store,
+    "insert",
+    async (...args: Parameters<typeof insert>) => {
+      if (args[0] === "repo_snapshots")
+        await s.store.remove("code_rounds", id, {});
+      return insert(...args);
+    },
+  );
+  await s.run(id);
+  assert.equal(await s.store.get("repo_snapshots", id), null);
+  assert.equal(s.reader.calls.length, 0);
+});
+
+test("a job called off while requests are set aside counts none of them", async (t) => {
+  let fail = true;
+  const s = await setup(t, {
+    writer: () => {
+      if (fail) throw quota();
+      return writing();
+    },
+  });
+  const id = await s.add();
+  await s.run(id);
+  fail = false;
+  const reserve = s.store.reserveMany.bind(s.store);
+  t.mock.method(
+    s.store,
+    "reserveMany",
+    async (...args: Parameters<typeof reserve>) => {
+      const done = await reserve(...args);
+      // The job's time runs out while the writer's request is set aside.
+      if (args[0] === "__code_budget") await s.time.advance(MAX_JOB_MS);
+      return done;
+    },
+  );
+  const update = s.store.update.bind(s.store);
+  const counted_: number[] = [];
+  t.mock.method(
+    s.store,
+    "update",
+    async (...args: Parameters<typeof update>) => {
+      const sent = (args[3] as Partial<CodeRound>).reserved?.writerSent;
+      if (sent !== undefined) counted_.push(sent);
+      return update(...args);
+    },
+  );
+  await s.run(id, s.jobs.retry(id), 0);
+  assert.equal((await s.get(id)).stopReason, "too_slow");
+  assert.equal(
+    counted_.some((sent) => sent > 1),
+    false,
+  );
+  assert.equal(s.writer.calls.length, 1);
+});
+
+test("a round stopped just as a request is counted does not send it", async (t) => {
+  const s = await setup(t);
+  const id = await s.add();
+  const update = s.store.update.bind(s.store);
+  let raced = false;
+  t.mock.method(
+    s.store,
+    "update",
+    async (...args: Parameters<typeof update>) => {
+      const patch = args[3] as Partial<CodeRound>;
+      if (!raced && patch.reserved?.writerSent === 1) {
+        raced = true;
+        const row = await s.get(id);
+        await update(
+          "code_rounds",
+          id,
+          {},
+          {
+            version: row.version + 1,
+            status: "stopped",
+          },
+        );
+      }
+      return update(...args);
+    },
+  );
+  await s.run(id);
+  assert.equal(raced, true);
+  assert.equal(s.writer.calls.length, 0);
+  assert.equal((await s.get(id)).status, "stopped");
+});
+
+test("a job that is called off calls off its download", async (t) => {
+  const s = await setup(t, { fetch: () => new Promise(() => {}) });
+  const id = await s.add();
+  s.jobs.start(id);
+  await s.time.advance(1000);
+  await s.store.remove("code_rounds", id, {});
+  await s.time.advance(BEAT_MS);
+  await s.jobs.idle();
+  assert.equal(s.fetched[0].signal.aborted, true);
+});
+
+test("a job called off in the download queue leaves at once and never downloads", async (t) => {
+  let release!: () => void;
+  const s = await setup(t, {
+    fetch: () =>
+      new Promise((resolve) => {
+        release = () => resolve(structuredClone(snapshot));
+      }),
+  });
+  const first = await s.add("a");
+  const second = await s.add("b");
+  s.jobs.start(first);
+  s.jobs.start(second);
+  await s.time.advance(1000);
+  await s.store.update(
+    "code_rounds",
+    second,
+    {},
+    {
+      status: "stopped",
+      version: 50,
+    },
+  );
+  await s.time.advance(BEAT_MS);
+  // Its job has ended, although the first download has not.
+  await s.jobs.retry(second);
+  await s.store.remove("code_rounds", second, {});
+  await s.time.advance(BEAT_MS);
+  release();
+  await s.time.advance(1000);
+  await s.jobs.idle();
+  assert.equal(s.fetched.length, 1);
+});
+
+test("a queued job that is deleted never downloads", async (t) => {
+  let release!: () => void;
+  const s = await setup(t, {
+    fetch: () =>
+      new Promise((resolve) => {
+        release = () => resolve(structuredClone(snapshot));
+      }),
+  });
+  const first = await s.add("a");
+  const second = await s.add("b");
+  s.jobs.start(first);
+  s.jobs.start(second);
+  await s.time.advance(1000);
+  await s.store.remove("code_rounds", second, {});
+  await s.time.advance(BEAT_MS);
+  release();
+  await s.time.advance(1000);
+  await s.jobs.idle();
+  assert.equal(s.fetched.length, 1);
+});
+
+test("a wait for a busy writer is cut short when the job's time runs out", async (t) => {
+  const late: { time?: ReturnType<typeof fakeClock> } = {};
+  const s = await setup(t, {
+    reader: () =>
+      new Promise<Reply>((resolve) => {
+        late.time!.clock.after(298_000, () => resolve(reading()));
+      }),
+    writer: () => {
+      throw busy();
+    },
+  });
+  late.time = s.time;
+  const id = await s.add();
+  s.jobs.start(id);
+  await s.time.advance(MAX_JOB_MS);
+  assert.equal((await s.get(id)).stopReason, "too_slow");
+});
+
+test("a save between reading and marking a stale round keeps it alive", async (t) => {
+  const s = await setup(t);
+  const id = await s.add();
+  const find = s.store.find.bind(s.store);
+  t.mock.method(s.store, "find", async (...args: Parameters<typeof find>) => {
+    const rows = await find(...args);
+    if (rows.length && rows[0].id === id)
+      await s.store.update(
+        "code_rounds",
+        id,
+        {},
+        {
+          version: 1,
+          beatAt: new Date(START + STALE_MS).toISOString(),
+        },
+      );
+    return rows;
+  });
+  assert.equal(await settleStale(s.store, START + STALE_MS + 1), 0);
+  assert.equal((await s.get(id)).status, "reading");
+  assert.equal(left(await s.get(id)), 12);
+});
+
+test("a retried round keeps its spare used up", async (t) => {
+  let fail = true;
+  const s = await setup(t, {
+    writer: () => {
+      if (fail) throw quota();
+      return reply();
+    },
+  });
+  const id = await s.add();
+  await s.run(id);
+  fail = false;
+  await s.store.update("code_rounds", id, {}, { spareLeft: 0 });
+  await s.run(id, s.jobs.retry(id));
+  assert.equal((await s.get(id)).stopReason, "ai_unusable");
+  assert.equal(s.writer.calls.length, 2);
+});
+
+test("nothing is set aside or given back for a round that has passed to another job", async (t) => {
+  const s = await setup(t);
+  const id = await s.add();
+  const mine = await s.get(id);
+  await s.store.update("code_rounds", id, {}, { jobId: "another" });
+  const saved = await s.get(id);
+  const totals = await s.totals();
+  assert.equal(await s.allowance.settle(mine), false);
+  await assert.rejects(
+    s.allowance.reserveMore(mine, DAY, { main: 2, writer: 0 }),
+    /another job/,
+  );
+  assert.deepEqual(await s.get(id), saved);
+  assert.deepEqual(await s.totals(), totals);
+});
+
+test("settling stale rounds leaves one saved since it was read", async (t) => {
+  const s = await setup(t);
+  const id = await s.add();
+  await s.store.update("code_rounds", id, {}, { status: "stopped" });
+  const find = s.store.find.bind(s.store);
+  t.mock.method(s.store, "find", async (...args: Parameters<typeof find>) => {
+    const rows = structuredClone(await find(...args));
+    if (rows.length)
+      await s.store.update("code_rounds", id, {}, { version: 1 });
+    return rows;
+  });
+  assert.equal(await settleStale(s.store, START), 0);
+  assert.equal(left(await s.get(id)), 12);
 });

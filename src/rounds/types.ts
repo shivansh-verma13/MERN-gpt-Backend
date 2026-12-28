@@ -44,6 +44,10 @@ export type CodeRound = {
   status: RoundStatus;
   stopReason: string | null;
   beatAt: string;
+  // The job that is preparing the round, or prepared it last.
+  jobId: string | null;
+  // The day the round was taken from the account's one a day.
+  startDay: string;
   steps: { text: string; at: string }[];
   leads: Lead[] | null;
   ledger: Ledger;

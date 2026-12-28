@@ -123,13 +123,20 @@ export function createAllowance(store: Store, limits: Limits) {
 
   // Gives back what was set aside and never sent. Lowering the saved amounts to
   // what was sent, only if nobody else has saved the round since, is what makes
-  // this happen once.
-  async function settle(round: CodeRound) {
+  // this happen once. Nothing is done for a round that has passed to another
+  // job or, with `unchanged`, was saved since the caller read it. False then,
+  // and when the round is gone.
+  async function settle(round: CodeRound, { unchanged = false } = {}) {
     for (let attempt = 0; attempt < 5; attempt++) {
       const saved = await store.get("code_rounds", round.id);
-      if (!saved) return;
+      if (
+        !saved ||
+        saved.jobId !== round.jobId ||
+        (unchanged && saved.version !== round.version)
+      )
+        return false;
       const { main, writer } = unsent(saved.reserved);
-      if (!main && !writer) return;
+      if (!main && !writer) return true;
       const patch = {
         reserved: {
           ...saved.reserved,
@@ -158,7 +165,7 @@ export function createAllowance(store: Store, limits: Limits) {
             ]),
         { key: WRITER, amount: writer },
       ]);
-      return;
+      return true;
     }
     throw new Error(
       "The round kept changing, so its unused AI requests were not given back.",
@@ -181,9 +188,12 @@ export function createAllowance(store: Store, limits: Limits) {
       day: string,
       more: { main: number; writer: number },
     ): Promise<Reservation> {
+      const owner = round.jobId;
       const load = async () => {
         const saved = await store.get("code_rounds", round.id);
         if (!saved) throw new Error("The round is not saved.");
+        if (saved.jobId !== owner)
+          throw new Error("The round has passed to another job.");
         return saved;
       };
       const first = await load();

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { AgentError, type AgentModel } from "../code/agent.js";
 import { fetchSnapshot } from "../code/github.js";
@@ -20,6 +21,7 @@ export const STALE_MS = 90_000,
 const GITHUB_MS = 60_000;
 const BUSY_WAITS = [5000, 15_000];
 const SNAPSHOT_MS = 86_400_000;
+const SWEEP_MS = 120_000;
 const ATTEMPTS = 5;
 const ACTIVE: RoundStatus[] = ["reading", "writing", "planning"];
 type Stage = "reading" | "writing" | "planning";
@@ -35,6 +37,8 @@ const REFUSED = [
   "too_much_text",
   "too_little_code",
 ];
+// And a round with no requests left for its answers can't get any back.
+const FINAL = [...REFUSED, "budget"];
 
 export type Clock = {
   now(): number;
@@ -107,11 +111,12 @@ function reasonFor(error: unknown, writing: boolean) {
 function unlessAborted<T>(promise: Promise<T>, signal: AbortSignal) {
   return new Promise<T>((resolve, reject) => {
     const aborted = () => reject(signal.reason);
-    if (signal.aborted) return aborted();
-    signal.addEventListener("abort", aborted, { once: true });
+    // The promise is always followed, so that a late failure is not unhandled.
     promise
       .then(resolve, reject)
       .finally(() => signal.removeEventListener("abort", aborted));
+    if (signal.aborted) return aborted();
+    signal.addEventListener("abort", aborted, { once: true });
   });
 }
 
@@ -125,7 +130,9 @@ export function createJobs(deps: JobDeps) {
     clock = realClock,
     onEvent,
   } = deps;
-  const running = new Map<string, Promise<void>>();
+  // `retry` is set while a retry has not yet saved the round.
+  type Job = { done: Promise<void>; retry: Promise<void> | null };
+  const running = new Map<string, Job>();
   // Settles when the last download asked for has ended.
   let downloads: Promise<unknown> = Promise.resolve();
 
@@ -138,21 +145,34 @@ export function createJobs(deps: JobDeps) {
   };
   const at = () => new Date(clock.now()).toISOString();
 
-  async function oneDownload<T>(signal: AbortSignal, step: () => Promise<T>) {
+  // A job's own time, which stands still while it waits its turn to download.
+  type Timer = { pause(): void; resume(): void };
+
+  async function oneDownload<T>(
+    signal: AbortSignal,
+    timer: Timer,
+    step: () => Promise<T>,
+  ) {
     const before = downloads;
     const mine = (async () => {
-      await before;
-      signal.throwIfAborted();
+      timer.pause();
+      try {
+        await unlessAborted(before, signal);
+      } finally {
+        timer.resume();
+      }
       return step();
     })();
-    downloads = mine.catch(() => {});
-    return unlessAborted(mine, signal);
+    // A job that leaves the queue early must not let the next one past.
+    downloads = Promise.allSettled([before, mine]);
+    return mine;
   }
 
   // The saved text of the round's repo, or the same commit fetched again.
   async function snapshotFor(
     row: CodeRound,
     signal: AbortSignal,
+    timer: Timer,
   ): Promise<Snapshot> {
     const saved = await store.get("repo_snapshots", row.id);
     // An expired one may not have been swept away yet.
@@ -167,16 +187,18 @@ export function createJobs(deps: JobDeps) {
           ...(folder ? folder.split("/").map(encodeURIComponent) : []),
         ].join("/")
       : row.input.repo;
-    const snapshot = await oneDownload(signal, async () => {
+    const snapshot = await oneDownload(signal, timer, async () => {
       const limit = new AbortController();
       const cancel = clock.after(GITHUB_MS, () =>
         limit.abort(new Stop("github_unavailable")),
       );
       try {
-        return await download(address, {
-          token: githubToken,
-          signal: AbortSignal.any([signal, limit.signal]),
-        });
+        const either = AbortSignal.any([signal, limit.signal]);
+        // The queue is freed even by a download that ignores this.
+        return await unlessAborted(
+          download(address, { token: githubToken, signal: either }),
+          either,
+        );
       } finally {
         cancel();
       }
@@ -189,6 +211,11 @@ export function createJobs(deps: JobDeps) {
     // Update first: an expired row still there would refuse an insert.
     if (!(await store.update("repo_snapshots", row.id, {}, value)))
       await store.insert("repo_snapshots", { id: row.id, ...value });
+    // Deleted while this was on its way, so none of its text is kept.
+    if (!(await store.get("code_rounds", row.id))) {
+      await store.remove("repo_snapshots", row.id, {});
+      throw new Superseded();
+    }
     return snapshot;
   }
 
@@ -197,11 +224,9 @@ export function createJobs(deps: JobDeps) {
     if (!found) return;
     // The latest saved copy, as far as this job knows.
     const row = found;
-    if (again) {
-      if (shownStatus(row, clock.now()) !== "stopped") return;
-      if (row.status === "stopped" && REFUSED.includes(row.stopReason ?? ""))
-        return;
-    } else if (!ACTIVE.includes(row.status)) return;
+    // Written on the round, which is how a job knows that it is still its own.
+    const jobId = randomUUID();
+    let claimed = false;
 
     const controller = new AbortController();
     const { signal } = controller;
@@ -211,6 +236,54 @@ export function createJobs(deps: JobDeps) {
       controller.abort(gone);
       return gone;
     };
+    const reload = async () => {
+      const latest = await store.get("code_rounds", id);
+      if (!latest || (claimed && latest.jobId !== jobId)) throw drop();
+      Object.assign(row, latest);
+    };
+    // False when someone else saved first. The round is then read again.
+    const tryWrite = async (patch: Partial<CodeRound>) => {
+      const changes = {
+        ...structuredClone(patch),
+        beatAt: at(),
+        updatedAt: at(),
+        version: row.version + 1,
+      };
+      if (
+        await store.update("code_rounds", id, { version: row.version }, changes)
+      ) {
+        Object.assign(row, changes);
+        return true;
+      }
+      await reload();
+      return false;
+    };
+
+    // Where to take the round up from what it already holds.
+    const needed = () =>
+      kindsFor(row.input).filter((kind) => kind === "code").length;
+    const nextStage = (): Stage =>
+      !row.repo || (needed() && row.codeQuestions.length >= needed())
+        ? "planning"
+        : row.leads
+          ? "writing"
+          : "reading";
+    // Asked again after each reread, so that the loser of a race stops.
+    const claimable = () =>
+      again
+        ? shownStatus(row, clock.now()) === "stopped" &&
+          !(row.status === "stopped" && FINAL.includes(row.stopReason ?? ""))
+        : ACTIVE.includes(row.status) && row.jobId === null;
+    let first: Stage = "planning";
+    let before: Partial<CodeRound> = {};
+    for (let attempt = 0; !claimed; attempt++) {
+      if (!claimable()) return;
+      if (attempt === ATTEMPTS) throw new Error("The round kept changing.");
+      first = nextStage();
+      before = { status: "stopped", stopReason: row.stopReason };
+      claimed = await tryWrite({ jobId, status: first, stopReason: null });
+    }
+
     // The round as the interviewer works on it. Its snapshot comes when needed.
     const round: Round = startRound(null as unknown as Snapshot);
     round.ledger = structuredClone(row.ledger);
@@ -242,30 +315,8 @@ export function createJobs(deps: JobDeps) {
       codeQuestions,
       questions,
     });
-    const reload = async () => {
-      const latest = await store.get("code_rounds", id);
-      if (!latest) throw drop();
-      Object.assign(row, latest);
-    };
-    // False when someone else saved first. The round is then read again.
-    const tryWrite = async (patch: Partial<CodeRound>) => {
-      const changes = {
-        ...structuredClone(patch),
-        beatAt: at(),
-        updatedAt: at(),
-        version: row.version + 1,
-      };
-      if (
-        await store.update("code_rounds", id, { version: row.version }, changes)
-      ) {
-        Object.assign(row, changes);
-        return true;
-      }
-      await reload();
-      return false;
-    };
     const stillOurs = () => {
-      if (!ACTIVE.includes(row.status)) throw drop();
+      if (!ACTIVE.includes(row.status) || row.jobId !== jobId) throw drop();
     };
     const save = (patch: () => Partial<CodeRound>) =>
       inTurn(async () => {
@@ -349,7 +400,8 @@ export function createJobs(deps: JobDeps) {
     ): AgentModel => {
       const noted: AgentModel = async (request) => {
         try {
-          const reply = await model(request);
+          // The job ends even if the model ignores being called off.
+          const reply = await unlessAborted(model(request), request.signal);
           answered = true;
           return reply;
         } catch (error) {
@@ -428,9 +480,22 @@ export function createJobs(deps: JobDeps) {
       report("ok");
     }
 
-    const stopTimer = clock.after(MAX_JOB_MS, () =>
-      controller.abort(new Stop("too_slow")),
-    );
+    let remaining = MAX_JOB_MS;
+    let since = 0;
+    let stopTimer = () => {};
+    const timer: Timer = {
+      pause() {
+        stopTimer();
+        remaining -= clock.now() - since;
+      },
+      resume() {
+        since = clock.now();
+        stopTimer = clock.after(remaining, () =>
+          controller.abort(new Stop("too_slow")),
+        );
+      },
+    };
+    timer.resume();
     let cancelBeat = () => {};
     const beat = () => {
       cancelBeat = clock.after(BEAT_MS, () => {
@@ -440,24 +505,19 @@ export function createJobs(deps: JobDeps) {
       });
     };
 
-    const needed = kindsFor(row.input).filter((k) => k === "code").length;
-    const first: Stage = !row.repo
-      ? "planning"
-      : needed && codeQuestions.length >= needed
-        ? "planning"
-        : leads
-          ? "writing"
-          : "reading";
+    // A round is never ready without a request for each of its answers.
+    const room = (stages: number) => {
+      const answers = questions.length || kindsFor(row.input).length;
+      if (round.budget.limit - round.budget.used < stages + answers)
+        throw new Stop("budget");
+    };
     // Outside the handling below, so that a retry that fails says so.
     if (again) {
       try {
         // Whatever the last job set aside and never sent.
         await allowance.settle(row);
-        let taken = false;
-        for (let attempt = 0; attempt < ATTEMPTS && !taken; attempt++)
-          taken = await tryWrite({ status: first, stopReason: null });
-        if (!taken) throw new Error("The round kept changing.");
       } catch (error) {
+        await tryWrite(before).catch(() => {});
         stopTimer();
         throw error;
       }
@@ -465,12 +525,16 @@ export function createJobs(deps: JobDeps) {
     }
 
     try {
-      if (!again && row.status !== first) await save(() => ({ status: first }));
       beat();
+      // A retry sends nothing unless the stages ahead of it and the answers fit.
+      if (again)
+        room(
+          questions.length ? 0 : { reading: 3, writing: 2, planning: 1 }[first],
+        );
 
       if (!questions.length) {
         if (first !== "planning") {
-          round.snapshot = await snapshotFor(row, signal);
+          round.snapshot = await snapshotFor(row, signal, timer);
           const { owner, repo, sha, folder } = round.snapshot;
           await save(() => ({
             repo: { owner, name: repo, sha, folder },
@@ -494,7 +558,7 @@ export function createJobs(deps: JobDeps) {
             return { status: "planning" };
           });
         await step("planning", async () => {
-          if (codeQuestions.length < needed)
+          if (codeQuestions.length < needed())
             throw new Stop("too_few_questions");
           questions = await planQuestions(row.input, codeQuestions, {
             model: reader,
@@ -506,6 +570,7 @@ export function createJobs(deps: JobDeps) {
         });
       }
       cancelBeat();
+      room(0);
       // A retry that had nothing left to send still has its answers to come.
       if (again && row.reserved.sent >= row.reserved.amount)
         await inTurn(() => reserve(null));
@@ -515,12 +580,18 @@ export function createJobs(deps: JobDeps) {
     } catch (error) {
       cancelBeat();
       await inTurn(async () => {}).catch(() => {});
-      const superseded =
+      let superseded =
         error instanceof Superseded || signal.reason instanceof Superseded;
+      // Another job may have taken the round without this one noticing yet.
+      if (!superseded)
+        await reload().catch(
+          (gone) => (superseded = gone instanceof Superseded),
+        );
       if (superseded) {
         // reserveMore may have added to a round that had been stopped.
         const latest = await store.get("code_rounds", id);
-        if (latest?.status === "stopped") await settleQuietly(latest);
+        if (latest?.status === "stopped" && latest.jobId === jobId)
+          await settleQuietly(latest);
         return;
       }
       const failure = signal.reason instanceof Stop ? signal.reason : error;
@@ -543,7 +614,7 @@ export function createJobs(deps: JobDeps) {
       }
       emit({ roundId: id, type: "stopped", reason });
       if (REFUSED.includes(reason))
-        await allowance.giveRoundBack(row.ownerId, row.reserved.day);
+        await allowance.giveRoundBack(row.ownerId, row.startDay);
     } finally {
       cancelBeat();
       stopTimer();
@@ -559,31 +630,46 @@ export function createJobs(deps: JobDeps) {
     }
   }
 
-  // One job for a round at a time. Resolves once a retry has saved the round as
-  // being prepared again.
+  // Resolves once a retry has saved the round as being prepared again.
   function launch(id: string, again: boolean) {
-    if (running.has(id)) return Promise.resolve();
-    return new Promise<void>((resolve, reject) => {
-      const job = work(id, again, resolve)
-        .then(resolve, (error: unknown) => {
-          log("round_job_failed", { type: (error as Error)?.name });
-          reject(error);
-        })
-        .finally(() => running.delete(id));
-      running.set(id, job);
+    let resolve!: () => void;
+    let reject!: (error: unknown) => void;
+    const saved = new Promise<void>((ok, no) => {
+      resolve = ok;
+      reject = no;
     });
+    const done = work(id, again, resolve)
+      .then(resolve, (error: unknown) => {
+        log("round_job_failed", { type: (error as Error)?.name });
+        reject(error);
+      })
+      .finally(() => running.delete(id));
+    const job: Job = { done, retry: again ? saved : null };
+    running.set(id, job);
+    const settled = () => void (job.retry = null);
+    saved.then(settled, settled);
+    return saved;
   }
 
   return {
+    // One job for a round at a time.
     start(roundId: string): void {
       // The failure is already logged, and the round goes stale.
-      launch(roundId, false).catch(() => {});
+      if (!running.has(roundId)) launch(roundId, false).catch(() => {});
     },
-    retry(roundId: string): Promise<void> {
-      return launch(roundId, true);
+    // Rejects rather than claim to have restarted a round whose last job is
+    // still here.
+    async retry(roundId: string): Promise<void> {
+      const job = running.get(roundId);
+      if (!job) return launch(roundId, true);
+      if (job.retry) return job.retry;
+      const round = await store.get("code_rounds", roundId);
+      if (round && shownStatus(round, clock.now()) === "stopped")
+        throw new Error("The round's last job has not ended yet.");
     },
     async idle(): Promise<void> {
-      while (running.size) await Promise.all(running.values());
+      while (running.size)
+        await Promise.all([...running.values()].map(({ done }) => done));
     },
   };
 }
@@ -613,8 +699,8 @@ export async function settleStale(store: Store, now = Date.now()) {
             continue;
           Object.assign(round, patch);
         }
-        await allowance.settle(round);
-        settled += 1;
+        // Retried since it was read, so its requests are wanted again.
+        if (await allowance.settle(round, { unchanged: true })) settled += 1;
       } catch {
         log("settle_failed", {});
       }
@@ -622,7 +708,26 @@ export async function settleStale(store: Store, now = Date.now()) {
   return settled;
 }
 
-// For the server's start, which this must neither delay nor crash.
-export function settleStaleInBackground(store: Store): void {
-  settleStale(store).catch(() => log("settle_stale_failed", {}));
+// A timer that does not keep the process alive.
+const idleClock: Clock = {
+  now: Date.now,
+  after(ms, run) {
+    const timer = setTimeout(run, ms);
+    timer.unref();
+    return () => clearTimeout(timer);
+  },
+};
+
+// Settles at once and then again and again, because a round that died just
+// before a restart is not stale yet. Neither delays nor crashes the server.
+export function settleStaleInBackground(
+  store: Store,
+  clock: Clock = idleClock,
+): void {
+  const sweep = () =>
+    void settleStale(store, clock.now())
+      .catch(() => log("settle_stale_failed", {}))
+      // Only now, so that one sweep never overlaps the next.
+      .finally(() => clock.after(SWEEP_MS, sweep));
+  sweep();
 }

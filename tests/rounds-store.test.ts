@@ -121,6 +121,8 @@ function round(
     spareLeft: 1,
     reserved: reserved(hasCode),
     integrity: [],
+    jobId: null,
+    startDay: day,
     version: 0,
     createdAt: `${day}T00:00:00.000Z`,
     updatedAt: `${day}T00:00:00.000Z`,

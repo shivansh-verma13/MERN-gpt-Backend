@@ -10,7 +10,7 @@ const server = app.listen(Number(process.env.PORT) || 5002, "0.0.0.0", () =>
     }),
   ),
 );
-// Rounds that an earlier process left half prepared.
+// Rounds that a dead process left half prepared, now and every 2 minutes.
 settleStaleInBackground(store);
 for (const sig of ["SIGINT", "SIGTERM"])
   process.on(sig, () => {

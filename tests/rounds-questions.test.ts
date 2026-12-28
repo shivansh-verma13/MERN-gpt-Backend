@@ -216,8 +216,8 @@ test("removeContacts keeps counts", () => {
     "+12000000 users",
     "+10 000 000 rows",
     "1234567890 events",
-    "Served 9876543210 requests and 1234567890+ records",
-    "9000000001 downloads, 9000000001 daily customers",
+    "Served 1234567890 requests and 1234567890+ records",
+    "1500000001 downloads, 2000000001 daily customers",
     "Order IDs 75000-99999",
     "1 ".repeat(5000),
   ])
@@ -226,6 +226,29 @@ test("removeContacts keeps counts", () => {
     removeContacts("Phone 9876543210\nCustomers: many"),
     "Phone [removed]\nCustomers: many",
   );
+});
+
+test("a phone number is removed whatever word follows it", () => {
+  for (const [given, clean] of [
+    ["+91 98765 43210 Sales Executive", "[removed] Sales Executive"],
+    ["9876543210    Accounts Assistant", "[removed]    Accounts Assistant"],
+    ["+91 9876543210 Products Lead", "[removed] Products Lead"],
+    [
+      "Call +1 555 123 4567 new patients line",
+      "Call [removed] new patients line",
+    ],
+    ["+91-9876543210\tUnits handled: 4", "[removed]\tUnits handled: 4"],
+    ["+91 98765 43210 sales desk", "[removed] sales desk"],
+    ["+65 6123 4567 patients", "[removed] patients"],
+    ["98765 43210 users", "[removed] users"],
+    ["555-123-4567 orders", "[removed] orders"],
+    ["9876543210 requests", "[removed] requests"],
+    ["09876543210 files", "[removed] files"],
+    ["1234567890 Events", "[removed] Events"],
+    ["1234567890  events", "[removed]  events"],
+    ["1234567890\tevents", "[removed]\tevents"],
+  ])
+    assert.equal(removeContacts(given), clean, given);
 });
 
 test("removeContacts run twice changes nothing more", () => {
@@ -315,6 +338,41 @@ test("a quote is a few words from one line", async () => {
     planQuestions(input({ job }), [], spending(jobQuote.model)),
     invalid,
   );
+});
+
+test("a job or résumé of one word can be quoted whole", async () => {
+  const about = [item("How would you open?", "Cashier"), three[1], three[2]];
+  const asked = about.map(({ text }) => item(text, "Cashier"));
+  const list = await planQuestions(
+    input({ job: " Cashier \n" }),
+    [],
+    spending(scripted(plan(...asked)).model),
+  );
+  assert.deepEqual(list[0].about, { from: "job", quote: "Cashier" });
+  const fromResume = await planQuestions(
+    input({ resume: "Cashier" }),
+    [],
+    spending(scripted(plan(asked[0], asked[1], three[2])).model),
+  );
+  assert.deepEqual(fromResume[0].about, { from: "resume", quote: "Cashier" });
+  for (const [source, quote] of [
+    ["Cashier", "Cash"],
+    ["Head cashier", "cashier"],
+    ["asha@mail.com", "[removed]"],
+  ]) {
+    const { model } = scripted(
+      plan(
+        item("How would you open?", quote),
+        item("And close?", quote),
+        three[2],
+      ),
+    );
+    await assert.rejects(
+      planQuestions(input({ resume: source }), [], spending(model)),
+      invalid,
+      quote,
+    );
+  }
 });
 
 test("with a job description, every role question quotes it", async () => {
@@ -671,6 +729,27 @@ test("neighbouring number words are read as one number", async () => {
     ["I halved the wait.", "The wait was cut in half."],
     ["It took one hour.", "It took 1 hour."],
     [long, "No one else did it, so I took one of the shifts."],
+  ])
+    assert.equal(await kept(said, stronger), stronger, stronger);
+});
+
+test("an invented fraction drops the stronger answer", async () => {
+  for (const [said, stronger] of [
+    [long, "I cut the work by a third."],
+    [long, "I covered two thirds of it."],
+    [long, "I saved a quarter of the time."],
+    [long, "I did three-quarters of it."],
+    ["I did a third of it.", "I did two thirds of it."],
+    ["I ran 3 wards.", "I ran three quarters of the wards."],
+  ])
+    assert.equal(await kept(said, stronger), null, stronger);
+  for (const [said, stronger] of [
+    [long, "I ran the third ward."],
+    [long, "I started in the first quarter."],
+    [long, "It was my third ward."],
+    ["I did one third of it.", "I did a third of it."],
+    ["I did 2 thirds of it.", "I did two thirds of it."],
+    ["I did three quarters of it.", "I did three-quarters of it."],
   ])
     assert.equal(await kept(said, stronger), stronger, stronger);
 });

@@ -39,10 +39,19 @@ const NUMBERS = new RegExp(
   "gu",
 );
 const MONEY = /(?:[₹$€£¥]|\b(?:rs|inr|usd|eur|gbp)\b\.?)\s*$/i;
-// Numbers followed by what they count, or listed as IDs, are not phone numbers.
+// What a number counts: in lower case, one space after it on the same line.
 const COUNTED =
-  /^\+?[ \t]*(?:(?:daily|monthly|active|unique|new|total|paying|registered)[ \t]+)?(?:users|rows|events|requests|records|customers|downloads|visitors|views|orders|transactions|patients|students|members|installs|clicks|lines|files|items|documents|subscribers|followers|sales|units|tickets|queries|hits|impressions|sessions|devices|products|accounts)\b/i;
+  /^\+? (?:(?:daily|monthly|active|unique|new|total|paying|registered) )?(?:users|rows|events|requests|records|customers|downloads|visitors|views|orders|transactions|patients|students|members|installs|clicks|lines|files|items|documents|subscribers|followers|sales|units|tickets|queries|hits|impressions|sessions|devices|products|accounts)\b/;
+// Numbers listed as IDs are not phone numbers either.
 const IDS = /\bIDs\b[\s:#]*$/;
+
+// A count can only be told from a phone number that is not laid out as usual: a
+// "+" with too few digits, or ten in a row that start low. Where unsure, the
+// number goes, as a lost count is better than a phone number left in.
+const mayBeCount = (text: string) => {
+  const digits = text.replace(/\D/g, "");
+  return text.startsWith("+") ? digits.length < 10 : /^[1-5]\d{9}$/.test(text);
+};
 
 // Only the usual ways of writing a phone number, so that dates, year ranges,
 // amounts and versions stay.
@@ -97,7 +106,7 @@ function removePhones(run: string, offset: number, all: string) {
       if (
         /^(?:[\p{L}\p{N}_%]|:\p{N})/u.test(after) ||
         (text.includes(".") && /^\.\d/.test(after)) ||
-        COUNTED.test(after) ||
+        (mayBeCount(text) && COUNTED.test(after)) ||
         IDS.test(before) ||
         !isPhone(text, before)
       )

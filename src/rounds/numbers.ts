@@ -84,7 +84,22 @@ export function quantities(text: string): (number | string)[] {
     const plural = word.endsWith("s") && MAGNITUDES.has(word.slice(0, -1));
     const magnitude = MAGNITUDES.get(plural ? word.slice(0, -1) : word);
 
-    if (/^\d/.test(word)) {
+    const part = /^(third|quarter)(s?)$/.exec(word);
+    if (part) {
+      // "two thirds" and "a quarter" are amounts. "the third" and "the first
+      // quarter" are not.
+      const of = part[1] === "third" ? 3 : 4;
+      const one = current === 1 || ["a", "an"].includes(tokens[i - 1]);
+      if (current !== null && (part[2] || one)) {
+        found.push(`${total + current}/${of}`);
+        total = scale = 0;
+        current = last = null;
+      } else {
+        end();
+        if (one) found.push(`1/${of}`);
+        else if (part[2]) found.push(word);
+      }
+    } else if (/^\d/.test(word)) {
       // "2 crore 40 lakh" is one number.
       const more =
         last === "magnitude" && current === 0 && MAGNITUDES.has(next ?? "");

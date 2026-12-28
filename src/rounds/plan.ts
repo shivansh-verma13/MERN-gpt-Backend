@@ -39,7 +39,7 @@ Rules:
 - All questions are different, from each other and from any already asked.
 - Fit the questions to the role. Don't assume what field it is in.
 - Never suggest that something the person says about themselves is untrue.
-- A quote is copied character for character from the résumé or job description, from two words to ${MAX_QUOTE} characters of one line. "[removed]" is not one of the words.`;
+- A quote is copied character for character from the résumé or job description, from two words to ${MAX_QUOTE} characters of one line, or all of a text that is a single word. "[removed]" is not one of the words.`;
 
 const submitPlan: ToolDefinition = {
   name: "submit_plan",
@@ -78,14 +78,18 @@ const NAMES = { resume: "résumé", job: "job description" };
 const same = (text: string) =>
   text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
 
-// A few words from one line, which says what a question is about.
-function isQuote(quote: string) {
-  const words = quote
+const countWords = (text: string) =>
+  text
     .replaceAll("[removed]", " ")
     .split(/\s+/)
-    .filter((word) => /[\p{L}\p{N}]/u.test(word));
+    .filter((word) => /[\p{L}\p{N}]/u.test(word)).length;
+
+// A few words from one line, which says what a question is about. A source of
+// one word, such as "Cashier", is quoted whole.
+function isQuote(quote: string, source: string) {
+  const words = countWords(quote);
   return (
-    words.length >= 2 &&
+    (words >= 2 || (words === 1 && quote === source.trim())) &&
     quote.length <= MAX_QUOTE &&
     !/[\r\n\u2028\u2029]/.test(quote)
   );
@@ -161,7 +165,7 @@ export async function planQuestions(
         seen.add(same(text));
         if (from) {
           const source = from === "job" ? job : resume;
-          if (!isQuote(quote))
+          if (!isQuote(quote, source))
             fail(
               `it needs a quote from the ${NAMES[from]}, two words to ${MAX_QUOTE} characters of one line`,
             );

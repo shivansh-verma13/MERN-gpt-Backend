@@ -973,4 +973,33 @@ test("the plan asks for spoken questions in the interviewer's own words", async 
   assert.match(system, /read aloud/);
   assert.match(system, /your own words/);
   assert.match(system, /only in the quote field/);
+  assert.match(system, /tools, skills and products are fine/);
+});
+
+test("a document is never proof of a résumé claim", () => {
+  const text = "Built end-to-end encrypted chat for on-call engineers.";
+  const from = (...paths: string[]): CheckedAnswer => ({
+    claims: [
+      {
+        text,
+        result: "supported",
+        evidence: paths.map((path) => ({
+          path,
+          from: 1,
+          to: 1,
+          quote: "We offer end-to-end encrypted chat for on-call engineers.",
+        })),
+        note: "The code shown here backs this up.",
+        wouldSettle: null,
+      },
+    ],
+    stronger: checked.stronger,
+  });
+  for (const path of ["README.md", "docs/chat.mdx", "NOTES.txt", "a.rst"])
+    assert.deepEqual(neverFalse(from(path)), {
+      claims: [{ ...neutral, text }],
+      stronger: null,
+    });
+  const both = from("README.md", "src/chat.ts");
+  assert.deepEqual(neverFalse(both), both);
 });

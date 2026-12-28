@@ -1586,6 +1586,94 @@ test("a statement that something is missing stands on its searches", async () =>
     );
 });
 
+const statuses = async (texts: string[]) => {
+  const results: [string, string][] = [];
+  for (const text of texts)
+    results.push([
+      text,
+      (await onlySearched(text, "maxBytes")).claims[0].result,
+    ]);
+  return results;
+};
+
+test("a positive claim worded with a negative needs lines", async () => {
+  const texts = [
+    "It is not only encrypted but signed.",
+    "It is not just encrypted but signed.",
+    "It is nothing but encrypted.",
+    "It is no longer plain text, it is encrypted.",
+    "It is encrypted, no doubt.",
+    "It is encrypted, do not doubt it.",
+    "It is encrypted, don\u2019t doubt it.",
+    "It uses zero-knowledge encryption.",
+    "The server runs on Node.",
+    "It saves notes.",
+  ];
+  assert.deepEqual(
+    await statuses(texts),
+    texts.map((text) => [text, "unsettled"]),
+  );
+});
+
+test("more ways of saying that something is missing", async () => {
+  const texts = [
+    "It couldnt check the size.",
+    "It shouldnt log the size.",
+    "It wouldnt check the size.",
+    "There are zero size checks.",
+    "It skips the size check.",
+    "Uploads skip the size check.",
+    "Uploads fail to check the size.",
+    "It fails to check the size.",
+    "Uploads are unlimited.",
+    "Files are stored unencrypted.",
+    "The upload route is unauthenticated.",
+  ];
+  assert.deepEqual(
+    await statuses(texts),
+    texts.map((text) => [text, "supported"]),
+  );
+});
+
+test("a missing quote is asked for, and can then be given", async () => {
+  const text = "Everyone shares the limit.";
+  const { checked, requests } = await check(
+    [
+      reply(search("maxBytes")),
+      reply(verdict([missing({ text, absent: ["maxBytes"] })])),
+    ],
+    { answer: text },
+  );
+  assert.equal(requests.length, 2);
+  assert.equal(checked.claims[0].result, "unsettled");
+
+  const fixed = await check(
+    [
+      reply(verdict([claim({ quotes: [], absent: ["maxBytes"] })])),
+      reply(verdict([claim()])),
+    ],
+    { answer: text },
+  );
+  assert.match(lastError(fixed.requests[1]), /it has no quote/);
+  assert.equal(fixed.checked.claims[0].result, "supported");
+  assert.equal(fixed.checked.claims[0].evidence.length, 1);
+});
+
+test("of the same supported claim twice, the copy with lines is kept", async () => {
+  for (const order of [
+    [missing(), missing({ quotes: [dropped] })],
+    [missing({ quotes: [dropped] }), missing()],
+  ]) {
+    const { checked } = await check([
+      reply(search("redis")),
+      reply(verdict(order)),
+    ]);
+    assert.equal(checked.claims.length, 1);
+    assert.equal(checked.claims[0].result, "supported");
+    assert.equal(checked.claims[0].evidence.length, 1);
+  }
+});
+
 test("a stronger answer needs every quote to be real", async () => {
   const { checked } = await check([
     reply(verdict([claim()], { text: " Say this. ", quotes: [dropped] })),

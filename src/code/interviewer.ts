@@ -495,8 +495,13 @@ const SAYS_MISSING = new RegExp(
 // Any statement in the negative. Only such a claim can be backed up by searches
 // that found nothing: they show nothing about what the code does do.
 const NEGATIVE_STATEMENT =
-  /\b(?:no(?!-(?!one\b))|not|never|none|nothing|nobody|nowhere|without|neither|nor|cannot|missing|lack(?:s|ed|ing)?|absent|dont|doesnt|didnt|isnt|arent|wasnt|werent|cant|wont|hasnt|havent)\b|n['\u2019]t\b/i;
-const DOCUMENT = /\.(?:mdx?|txt|rst)$/i;
+  /\b(?:no(?!-(?!one\b))|not|never|none|nothing|nobody|nowhere|without|neither|nor|cannot|missing|lack(?:s|ed|ing)?|absent|dont|doesnt|didnt|isnt|arent|wasnt|werent|cant|wont|hasnt|havent|couldnt|shouldnt|wouldnt|zero(?!-)|skips?|fails? to|unlimited|unencrypted|unauthenticated)\b|n['\u2019]t\b/i;
+// Words that hold a negative and still say that something is there.
+const STILL_POSITIVE =
+  /\b(?:not only|not just|nothing but|no longer|no doubt|(?:do not|don['\u2019]?t) doubt)\b/g;
+const saysNot = (claim: string) =>
+  NEGATIVE_STATEMENT.test(keyOf(claim).replace(STILL_POSITIVE, " "));
+export const DOCUMENT = /\.(?:mdx?|txt|rst)$/i;
 
 type Read = z.output<typeof checkInput>["claims"][number] & {
   cut: boolean;
@@ -520,6 +525,10 @@ function faults(round: Round, claim: Read): string[] {
   if (wrong.length) found.push(`${wrong.join("; ")}: ${QUOTE_ERROR}`);
   else if (!evidence.length && (result === "contradicted" || !absent.length))
     found.push("it has no quote");
+  else if (result === "supported" && !evidence.length && !saysNot(text))
+    found.push(
+      "it has no quote, and absent alone only backs up a statement that something is missing",
+    );
   if (unsearched.length)
     found.push(
       `absent names texts you never searched for: ${unsearched.map(short).join(", ")}`,
@@ -577,8 +586,7 @@ function judge(round: Round, claim: Read): Claim {
   const settled =
     result === "contradicted"
       ? !wrong.length && evidence.some(({ path }) => !DOCUMENT.test(path))
-      : evidence.length ||
-        (absent.length && NEGATIVE_STATEMENT.test(keyOf(text)));
+      : evidence.length || (absent.length && saysNot(text));
   if (!settled)
     return unsettled(
       text,
@@ -609,7 +617,11 @@ function merge(claims: Claim[]): Claim[] {
     const key = keyOf(claim.text);
     const first = merged.get(key);
     if (!first) merged.set(key, claim);
-    else if (first.result !== claim.result)
+    else if (first.result === claim.result) {
+      // The copy with lines shows the person why.
+      if (claim.result === "supported" && !first.evidence.length)
+        merged.set(key, claim);
+    } else
       merged.set(
         key,
         unsettled(

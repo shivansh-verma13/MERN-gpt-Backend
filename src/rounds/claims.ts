@@ -1,6 +1,7 @@
 import type { AgentModel } from "../code/agent.js";
 import {
   checkAnswer,
+  DOCUMENT,
   type CheckedAnswer,
   type CodeQuestion,
   type Round,
@@ -9,10 +10,10 @@ import {
 // A résumé claim is never called false: the repo may not be all of the work. So a
 // doubt says nothing of the model's own, in its note or anywhere else. And it is
 // about something built, so only lines of code back it up: a search that found
-// nothing never does.
+// nothing never does, and nor does a document: it says, and does not show.
 export function neverFalse(checked: CheckedAnswer): CheckedAnswer {
   const isBacked = ({ result, evidence }: CheckedAnswer["claims"][number]) =>
-    result === "supported" && evidence.length > 0;
+    result === "supported" && evidence.some(({ path }) => !DOCUMENT.test(path));
   const backed = checked.claims.every(isBacked);
   return {
     claims: checked.claims.map((claim) =>

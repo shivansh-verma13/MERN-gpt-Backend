@@ -4,6 +4,8 @@ import { gunzipSync } from "node:zlib";
 import { AgentError, type AgentModel } from "../src/code/agent.js";
 import { RepoError, type RepoErrorCode } from "../src/code/types.js";
 import type { fetchSnapshot } from "../src/code/github.js";
+import v8 from "node:v8";
+import vm from "node:vm";
 import { MongoMemoryServer } from "mongodb-memory-server";
 import { JsonStore, MongoStore } from "../src/store.js";
 import type { Store } from "../src/types.js";
@@ -11,6 +13,7 @@ import { createAllowance } from "../src/rounds/allowance.js";
 import {
   BEAT_MS,
   createJobs,
+  FINAL,
   MAX_JOB_MS,
   settleStale,
   settleStaleInBackground,
@@ -1952,4 +1955,130 @@ test("settling stale rounds leaves one saved since it was read", async (t) => {
   });
   assert.equal(await settleStale(s.store, START), 0);
   assert.equal(left(await s.get(id)), 12);
+});
+
+test("the download queue keeps no repo text", async (t) => {
+  let held!: WeakRef<object>;
+  const s = await setup(t, {
+    fetch: async () => {
+      const copy = structuredClone(snapshot);
+      held = new WeakRef(copy);
+      return copy;
+    },
+  });
+  await s.run(await s.add());
+  v8.setFlagsFromString("--expose-gc");
+  const collect = vm.runInNewContext("gc") as () => void;
+  await flush();
+  collect();
+  assert.equal(held.deref(), undefined);
+});
+
+test("a long reading stops with budget before the writer is asked", async (t) => {
+  const s = await setup(t);
+  const id = await s.add();
+  await s.store.update("code_rounds", id, {}, { requestsUsed: 7 });
+  await s.run(id);
+  assert.equal((await s.get(id)).stopReason, "budget");
+  assert.equal(s.writer.calls.length, 0);
+});
+
+test("a long writing stops with budget before the planner is asked", async (t) => {
+  const s = await setup(t, {
+    writer: (_, call) => (call === 1 ? reply() : writing()),
+  });
+  const id = await s.add();
+  await s.store.update("code_rounds", id, {}, { requestsUsed: 6 });
+  await s.run(id);
+  assert.equal((await s.get(id)).stopReason, "budget");
+  assert.equal(s.writer.calls.length, 2);
+  assert.equal(s.reader.calls.length, 1);
+});
+
+test("settling reads only the 50 newest stopped rounds, and every one being prepared", async (t) => {
+  const s = await setup(t);
+  const base = await s.get(await s.add());
+  await s.store.remove("code_rounds", base.id, {});
+  const insert = (status: "stopped" | "reading", i: number) =>
+    s.store.insert("code_rounds", {
+      ...structuredClone(base),
+      id: `${status}-${i}`,
+      createRequestId: `${status}-${i}`,
+      status,
+      // Those being prepared are older, so as not to be among the newest.
+      createdAt: new Date(
+        START + i - (status === "reading" ? 1000 : 0),
+      ).toISOString(),
+    });
+  for (let i = 0; i < 51; i++) {
+    await insert("stopped", i);
+    await insert("reading", i);
+  }
+  assert.equal(await settleStale(s.store, START + STALE_MS + 1000), 101);
+  assert.equal(left(await s.get("stopped-0")), 12);
+  assert.equal(left(await s.get("stopped-1")), 0);
+  assert.equal(left(await s.get("reading-0")), 0);
+});
+
+test("a retry that loses the race for a round leaves it to the winner", async (t) => {
+  let fail = true;
+  const s = await setup(t, {
+    writer: () => {
+      if (fail) throw quota();
+      return writing();
+    },
+  });
+  const id = await s.add();
+  await s.run(id);
+  fail = false;
+  const update = s.store.update.bind(s.store);
+  let raced = false;
+  t.mock.method(
+    s.store,
+    "update",
+    async (...args: Parameters<typeof update>) => {
+      if (!raced && (args[3] as Partial<CodeRound>).jobId) {
+        raced = true;
+        const row = await s.get(id);
+        await update(
+          "code_rounds",
+          id,
+          {},
+          {
+            jobId: "another",
+            status: "writing",
+            version: row.version + 1,
+          },
+        );
+      }
+      return update(...args);
+    },
+  );
+  await s.run(id, s.jobs.retry(id));
+  assert.equal(raced, true);
+  assert.equal((await s.get(id)).jobId, "another");
+  assert.equal(s.writer.calls.length, 1);
+});
+
+test("a retry whose settling fails puts the round back to stopped", async (t) => {
+  const s = await setup(t, {
+    writer: () => {
+      throw quota();
+    },
+  });
+  const id = await s.add();
+  await s.run(id);
+  t.mock.method(s.allowance, "settle", async () => {
+    throw new Error("store down");
+  });
+  await assert.rejects(s.jobs.retry(id), /store down/);
+  const row = await s.get(id);
+  assert.equal(row.status, "stopped");
+  assert.equal(row.stopReason, "ai_quota");
+});
+
+test("the reasons a retry can't get past are there for the routes", () => {
+  assert.ok(FINAL.includes("budget"));
+  assert.ok(FINAL.includes("too_big"));
+  assert.ok(!FINAL.includes("ai_quota"));
 });

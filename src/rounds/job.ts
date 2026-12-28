@@ -22,6 +22,8 @@ const GITHUB_MS = 60_000;
 const BUSY_WAITS = [5000, 15_000];
 const SNAPSHOT_MS = 86_400_000;
 const SWEEP_MS = 120_000;
+// The rest are older and have mostly been settled already.
+const STOPPED_SWEPT = 50;
 const ATTEMPTS = 5;
 const ACTIVE: RoundStatus[] = ["reading", "writing", "planning"];
 type Stage = "reading" | "writing" | "planning";
@@ -38,7 +40,7 @@ const REFUSED = [
   "too_little_code",
 ];
 // And a round with no requests left for its answers can't get any back.
-const FINAL = [...REFUSED, "budget"];
+export const FINAL: readonly string[] = [...REFUSED, "budget"];
 
 export type Clock = {
   now(): number;
@@ -164,7 +166,8 @@ export function createJobs(deps: JobDeps) {
       return step();
     })();
     // A job that leaves the queue early must not let the next one past.
-    downloads = Promise.allSettled([before, mine]);
+    // Its results are dropped, or each link would keep every repo before it.
+    downloads = Promise.allSettled([before, mine]).then(() => {});
     return mine;
   }
 
@@ -545,6 +548,8 @@ export function createJobs(deps: JobDeps) {
             leads = await readRepo(round, reader, signal, onStep);
             return { status: "writing" };
           });
+        // Checked before each send that a long stage could have left no room for.
+        if (first !== "planning") room(2);
         if (first !== "planning")
           await step("writing", async () => {
             codeQuestions = await writeQuestions(
@@ -557,6 +562,7 @@ export function createJobs(deps: JobDeps) {
             );
             return { status: "planning" };
           });
+        room(1);
         await step("planning", async () => {
           if (codeQuestions.length < needed())
             throw new Stop("too_few_questions");
@@ -681,7 +687,11 @@ export async function settleStale(store: Store, now = Date.now()) {
   const allowance = createAllowance(store, { dailyLimit: 0 });
   let settled = 0;
   for (const status of [...ACTIVE, "stopped"] as const)
-    for (const round of await store.find("code_rounds", { status }, 1000)) {
+    for (const round of await store.find(
+      "code_rounds",
+      { status },
+      status === "stopped" ? STOPPED_SWEPT : 1000,
+    )) {
       const { amount, sent, writerAmount, writerSent } = round.reserved;
       if (shownStatus(round, now) !== "stopped") continue;
       const unsent = amount > sent || writerAmount > writerSent;

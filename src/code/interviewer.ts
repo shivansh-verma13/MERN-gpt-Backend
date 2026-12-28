@@ -100,15 +100,30 @@ const clean = (text: string) =>
 
 // Escaped quote marks are always stray. An escaped line break only is where it
 // reads as one: "\n", "\t" and "\\" may well be what the sentence is about.
-const STRAY = /\\\\|\\(["`])|(?<!["'`])\\(?:r\\n|n)(?=\s|\p{Lu}|$)/gu;
+// Nothing follows the repeat in either pattern, so long text stays quick.
+const STRAY_MARKS = /\\\\|\\(["`])/g;
+const BREAKS = /\\\\|(?:\\(?:r\\)?n)+/g;
+// A quote mark at the end of a word or a call closes, and does not open.
+const OPENS_QUOTE = /(?:^|[\s([{=,:+])["'`]$/;
 
 // For text people read. What the code shown with it holds is part of that code.
-const tidy = (text: string, shown: Evidence[] = []) =>
-  text.replace(STRAY, (escape, mark?: string) =>
-    escape === "\\\\" || shown.some(({ quote }) => quote.includes(escape))
-      ? escape
-      : (mark ?? "\n"),
-  );
+function tidy(text: string, shown: Evidence[] = []) {
+  const held = (escape: string) =>
+    shown.some(({ quote }) => quote.includes(escape));
+  return text
+    .replace(STRAY_MARKS, (escape, mark?: string) =>
+      mark && !held(escape) ? mark : escape,
+    )
+    .replace(BREAKS, (run, at: number, all: string) => {
+      const next = all.slice(at + run.length, at + run.length + 2);
+      const readsAsBreak =
+        run !== "\\\\" &&
+        /^(?:\s|\p{Lu}|$)/u.test(next) &&
+        !OPENS_QUOTE.test(all.slice(Math.max(0, at - 2), at)) &&
+        !held(run.startsWith("\\r") ? "\\r\\n" : "\\n");
+      return readsAsBreak ? "\n" : run;
+    });
+}
 
 // For matching a claim against the answer, where a wrong guess matches nothing.
 const unescapeAll = (text: string) =>
@@ -188,7 +203,7 @@ function readQuestion(
   );
   if (unopened.length)
     return `flow names files you have not opened with read_file: ${unopened.join(", ")}`;
-  const asked = tidy(text, evidence);
+  const asked = tidy(text, evidence).trim();
   const lines = JSON.stringify(evidence);
   if (
     kept.some(
@@ -203,7 +218,7 @@ function readQuestion(
     topic,
     text: asked,
     basis: evidence,
-    facts: facts.map((fact) => tidy(fact, evidence)),
+    facts: filled(facts.map((fact) => tidy(fact, evidence))),
     flow,
   };
 }

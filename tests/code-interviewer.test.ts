@@ -1284,3 +1284,52 @@ test("a claim about an escape in code keeps its result", async () => {
   assert.equal(checked.claims[0].text, answer);
   assert.equal(checked.claims[0].result, "supported");
 });
+
+const lostBreaks: [string, string][] = [
+  [
+    String.raw`It saves the note.\n\nThen it replies.`,
+    "It saves the note. Then it replies.",
+  ],
+  ["It calls `save`\\nThen it replies.", "It calls `save`\nThen it replies."],
+  [
+    String.raw`It calls save()\r\nThen it replies.`,
+    "It calls save()\nThen it replies.",
+  ],
+];
+for (const [note, shown] of lostBreaks)
+  test(`escaped breaks are lost from: ${note}`, async () => {
+    const { checked } = await check([reply(verdict([claim({ note })]))]);
+    assert.equal(checked.claims[0].note, shown);
+  });
+
+for (const note of [
+  String.raw`It joins on "\n Then" only.`,
+  String.raw`It joins on ('\n') only.`,
+])
+  test(`a quoted break stays: ${note}`, async () => {
+    const { checked } = await check([reply(verdict([claim({ note })]))]);
+    assert.equal(checked.claims[0].note, note);
+  });
+
+for (const [what, note] of [
+  ["escaped breaks", `${"\\n".repeat(100_000)}x`],
+  ["backslashes", "\\".repeat(100_000)],
+])
+  test(`a note of 100,000 ${what} is quick to tidy`, async () => {
+    const started = performance.now();
+    await check([reply(verdict([claim({ note })]))]);
+    const took = performance.now() - started;
+    assert.ok(took < 2000, `took ${Math.round(took)} ms`);
+  });
+
+test("a question and its facts are trimmed after tidying", async () => {
+  const [one, two] = good(2);
+  const escaped = ask(String.raw`Who is the owner here?\n`, {
+    topic: "other",
+    facts: [String.raw`Each note has an owner.\n\n`],
+  });
+  const { model } = scripted(reply(opened, questions(one, two, escaped)));
+  const list = await prepareQuestions(startRound(snapshot()), model, signal);
+  assert.equal(list[2].text, "Who is the owner here?");
+  assert.deepEqual(list[2].facts, ["Each note has an owner."]);
+});

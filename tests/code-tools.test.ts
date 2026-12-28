@@ -437,3 +437,21 @@ test("locate refuses a quote whose start is blank only once unescaped", () => {
   ])
     assert.equal(inFile(code, quote), null, quote);
 });
+
+test("locate does not let a stray escaped break swap one line for another", () => {
+  const first = String.raw`const rows = text.split("\\n");`;
+  const code = [
+    `${first} // c`,
+    "keep(rows);",
+    String.raw`const rows = text.split("\n");`,
+  ].join("\n");
+  for (const end of [
+    String.raw`\n`,
+    String.raw`\r\n`,
+    String.raw`\n\n`,
+    String.raw` \n`,
+  ])
+    assert.equal(inFile(code, first + end), null, end);
+  assert.equal(inFile(code, String.raw`keep(rows);\n`)?.from, 2);
+  assert.equal(inFile(code, String.raw`\n\n\n\n\n\n`), null);
+});

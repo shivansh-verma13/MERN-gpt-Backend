@@ -73,10 +73,16 @@ export function locate(
   // Only when the quote as given is nowhere, not even in part of a line. Else
   // a refused part of one line could match another that does the opposite.
   const given = normalised(quote);
+  // A stray break at the end must not get part of a line past that rule.
+  const bare = given.replace(/(?:(?:\\r)?\\n)+$/, "").trimEnd();
   const found = matches(
     text,
     path,
-    text.includes(given) ? given : unescaped(given),
+    text.includes(given)
+      ? given
+      : text.includes(bare)
+        ? bare
+        : unescaped(given),
   );
 
   // What was opened most recently is what the interviewer most likely means.

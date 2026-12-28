@@ -492,6 +492,10 @@ const SAYS_MISSING = new RegExp(
   String.raw`\b(?:nothing|nobody|nowhere|no[\s-]one)\s+(?!(?:can|could|is|are|was|were|gets|else)\b)(?:${SAME_CLAUSE}){0,4}(?<!\b(?:an?|the|with)\s+)(?:${CODE_DOES})\b`,
   "i",
 );
+// Any statement in the negative. Only such a claim can be backed up by searches
+// that found nothing: they show nothing about what the code does do.
+const NEGATIVE_STATEMENT =
+  /\b(?:no(?!-(?!one\b))|not|never|none|nothing|nobody|nowhere|without|neither|nor|cannot|missing|lack(?:s|ed|ing)?|absent|dont|doesnt|didnt|isnt|arent|wasnt|werent|cant|wont|hasnt|havent)\b|n['\u2019]t\b/i;
 const DOCUMENT = /\.(?:mdx?|txt|rst)$/i;
 
 type Read = z.output<typeof checkInput>["claims"][number] & {
@@ -573,7 +577,8 @@ function judge(round: Round, claim: Read): Claim {
   const settled =
     result === "contradicted"
       ? !wrong.length && evidence.some(({ path }) => !DOCUMENT.test(path))
-      : evidence.length || absent.length;
+      : evidence.length ||
+        (absent.length && NEGATIVE_STATEMENT.test(keyOf(text)));
   if (!settled)
     return unsettled(
       text,

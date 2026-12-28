@@ -183,12 +183,13 @@ async function run(
   answer: (request: Request, sent: number) => Reply,
   maxRequests = 1000,
   loading = load,
+  using = cases,
 ) {
   const printed: string[] = [];
   const asked: string[] = [];
   let sent = 0;
   const finished = await runAccuracy({
-    cases,
+    cases: using,
     dir,
     ...pair((request) => answer(request, ++sent), asked),
     modelName: "fake",
@@ -637,9 +638,14 @@ test("a fault in our own code stops the run and is not saved", async (t) => {
 
 test("a claim that rests on a proved absence can be saved and read", async (t) => {
   const dir = await folder(t);
-  await run(dir, (request) => {
+  // Only a claim that says something is missing can rest on that alone.
+  const said = "Nothing uses Redis for the limit.";
+  const absences = readCases(
+    casesText.replaceAll(/Everyone shares limit \d\./g, said),
+  );
+  const answer = (request: Request) => {
     if (preparing(request)) return good(request);
-    const answer = answerIn(request);
+    const text = answerIn(request);
     return reply(
       { name: "search_code", args: { text: "redis" } },
       {
@@ -647,7 +653,7 @@ test("a claim that rests on a proved absence can be saved and read", async (t) =
         args: {
           claims: [
             {
-              text: answer,
+              text,
               result: "supported",
               quotes: [],
               absent: ["redis"],
@@ -658,8 +664,9 @@ test("a claim that rests on a proved absence can be saved and read", async (t) =
         },
       },
     );
-  });
-  const unit = (await readResults(dir, cases, "fake")).get(
+  };
+  await run(dir, answer, 1000, load, absences);
+  const unit = (await readResults(dir, absences, "fake")).get(
     "answer-one-1-correct",
   )!;
   assert.ok(unit.kind === "answer");

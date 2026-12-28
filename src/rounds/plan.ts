@@ -37,6 +37,8 @@ const SYSTEM = `You are an experienced interviewer, preparing to interview someo
 Rules:
 - Each question is at most ${MAX_QUESTION} characters, in plain English, and asks one thing.
 - All questions are different, from each other and from any already asked.
+- Write each question as you would say it to the person, in natural spoken English that is correct when read aloud.
+- Refer to what the job description or résumé says in your own words. Never paste its wording into a question: exact words go only in the quote field.
 - Fit the questions to the role. Don't assume what field it is in.
 - Never suggest that something the person says about themselves is untrue.
 - A quote is copied character for character from the résumé or job description, from two words to ${MAX_QUOTE} characters of one line, or all of a text that is a single word. "[removed]" is not one of the words.`;
@@ -124,9 +126,9 @@ export async function planQuestions(
     const from = sourceFor(kind, job);
     const quote =
       from === "job"
-        ? " Name something the job description asks for, and quote it."
+        ? " Ask about something the job description asks for, and give its exact words in the quote field."
         : from === "resume"
-          ? " Quote the words of the résumé it is about."
+          ? " Give the words of the résumé it is about in the quote field."
           : " No quote.";
     return `${i + 1}. Write ${what}.${quote}`;
   });

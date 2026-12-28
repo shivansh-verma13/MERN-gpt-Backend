@@ -7,12 +7,16 @@ import {
 } from "../code/interviewer.js";
 
 // A résumé claim is never called false: the repo may not be all of the work. So a
-// doubt says nothing of the model's own, in its note or anywhere else.
+// doubt says nothing of the model's own, in its note or anywhere else. And it is
+// about something built, so only lines of code back it up: a search that found
+// nothing never does.
 export function neverFalse(checked: CheckedAnswer): CheckedAnswer {
-  const backed = checked.claims.every(({ result }) => result === "supported");
+  const isBacked = ({ result, evidence }: CheckedAnswer["claims"][number]) =>
+    result === "supported" && evidence.length > 0;
+  const backed = checked.claims.every(isBacked);
   return {
     claims: checked.claims.map((claim) =>
-      claim.result === "supported"
+      isBacked(claim)
         ? claim
         : {
             text: claim.text,

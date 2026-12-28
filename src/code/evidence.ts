@@ -19,17 +19,16 @@ function wholeLines(text: string, start: number, end: number) {
   return text.slice(first, last);
 }
 
-// Finds a quote of whole lines in the file, and works out its lines here.
-export function locate(
-  snapshot: Snapshot,
-  ledger: Ledger,
-  path: string,
-  quote: string,
-): Evidence | null {
-  const text = snapshot.files.find((file) => file.path === path)?.text;
+// Models often escape a quote once more than JSON needs.
+const unescaped = (quote: string) =>
+  quote.replace(/\\(r\\n|[nt"\\])/g, (_, code: string) =>
+    code === "t" ? "\t" : code === '"' || code === "\\" ? code : "\n",
+  );
+
+// Every place where the quote is found as whole lines.
+function matches(text: string, path: string, quote: string): Evidence[] {
   const wanted = quote.replaceAll("\r\n", "\n").trim();
-  if (text === undefined || [...wanted.replace(/\s/g, "")].length < MIN_QUOTE)
-    return null;
+  if ([...wanted.replace(/\s/g, "")].length < MIN_QUOTE) return [];
 
   const found: Evidence[] = [];
   let line = 1;
@@ -50,6 +49,21 @@ export function locate(
         quote: full,
       });
   }
+  return found;
+}
+
+// Finds a quote of whole lines in the file, and works out its lines here.
+export function locate(
+  snapshot: Snapshot,
+  ledger: Ledger,
+  path: string,
+  quote: string,
+): Evidence | null {
+  const text = snapshot.files.find((file) => file.path === path)?.text;
+  if (text === undefined) return null;
+  // As given first, so that code which really holds "\n" still matches.
+  let found = matches(text, path, quote);
+  if (!found.length) found = matches(text, path, unescaped(quote));
 
   // What was opened most recently is what the interviewer most likely means.
   for (const range of [...ledger.opened].reverse()) {

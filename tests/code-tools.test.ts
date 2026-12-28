@@ -364,3 +364,52 @@ test("search_code trims the text, so padding proves nothing absent", () => {
   assert.equal(provedAbsent(snapshot, ledger, "cors"), true);
   assert.equal(provedAbsent(snapshot, ledger, " CORS\t"), true);
 });
+
+// The file's own lines, one of which holds a real backslash and "n".
+const ESCAPABLE = [
+  'const key = (isAuth ? "auth:" : "api:") + (req.ip ?? "unknown");',
+  'const body = lines.join("\n");',
+  "\tsend(key, body);",
+].join("\n");
+const [KEY, JOIN, SEND] = ESCAPABLE.split("\n");
+// As Gemini sends them: escaped once more than they should be.
+const twice = (text: string) => JSON.stringify(text).slice(1, -1);
+
+const escaped: [string, string, number, number][] = [
+  ["escaped line breaks", `${JOIN}\\n${SEND}`, 2, 3],
+  ["escaped Windows line breaks", `${JOIN}\\r\\n${SEND}`, 2, 3],
+  ["escaped double quotes", KEY.replaceAll('"', '\\"'), 1, 1],
+  ["escaped quotes and line breaks", twice(`${KEY}\n${JOIN}`), 1, 2],
+  ["an escaped tab and backslash", twice(`${JOIN}\n${SEND}`), 2, 3],
+  ["a real backslash, quoted exactly", JOIN, 2, 2],
+  ["a real backslash in an escaped quote", twice(`${KEY}\n${JOIN}`), 1, 2],
+  ["an escaped line break at each end", `\\n${KEY}\\n`, 1, 1],
+];
+for (const [what, quote, from, to] of escaped)
+  test(`locate reads ${what}`, () => {
+    assert.deepEqual(inFile(ESCAPABLE, quote), {
+      path: "a.ts",
+      from,
+      to,
+      quote: ESCAPABLE.split("\n")
+        .slice(from - 1, to)
+        .join("\n"),
+    });
+  });
+
+test("locate tries a quote as given before undoing any escaping", () => {
+  const code = 'log("a\\tb");\nlog("a\tb");';
+  assert.equal(inFile(code, String.raw`log("a\tb");`)?.from, 1);
+});
+
+test("locate still refuses a wrong quote that is escaped", () => {
+  for (const quote of [
+    twice(`${KEY}\nconst other = "x";`),
+    twice(`${SEND}\n${KEY}`),
+    twice('(isAuth ? "auth:" : "api:")'),
+    twice('a: "b"'),
+    // Only one level is undone.
+    twice(twice(`${KEY}\n${JOIN}`)),
+  ])
+    assert.equal(inFile(ESCAPABLE, quote), null, quote);
+});

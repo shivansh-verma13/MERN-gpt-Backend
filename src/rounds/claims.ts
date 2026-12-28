@@ -6,11 +6,13 @@ import {
   type CodeQuestion,
   type Round,
 } from "../code/interviewer.js";
+import { CLAIM_REQUESTS } from "../code/interviewer-prompts.js";
 
 // A résumé claim is never called false: the repo may not be all of the work. So a
 // doubt says nothing of the model's own, in its note or anywhere else. And it is
 // about something built, so only lines of code back it up: a search that found
 // nothing never does, and nor does a document: it says, and does not show.
+// checkAnswer holds comments to the same, as only it has the files.
 export function neverFalse(checked: CheckedAnswer): CheckedAnswer {
   const isBacked = ({ result, evidence }: CheckedAnswer["claims"][number]) =>
     result === "supported" && evidence.some(({ path }) => !DOCUMENT.test(path));
@@ -39,5 +41,8 @@ export async function checkClaim(
   model: AgentModel,
   signal: AbortSignal,
 ): Promise<CheckedAnswer> {
-  return neverFalse(await checkAnswer(round, question, answer, model, signal));
+  const options = { requests: CLAIM_REQUESTS };
+  return neverFalse(
+    await checkAnswer(round, question, answer, model, signal, options),
+  );
 }

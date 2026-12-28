@@ -12,6 +12,8 @@ import {
   type CodeQuestion,
 } from "../src/code/interviewer.js";
 import { checkClaim, neverFalse } from "../src/rounds/claims.js";
+import { checkAnswer } from "../src/code/interviewer.js";
+import { CLAIM_REQUESTS } from "../src/code/interviewer-prompts.js";
 import { coachAnswer } from "../src/rounds/coach.js";
 import { plainQuestions, planQuestions } from "../src/rounds/plan.js";
 import { removeContacts } from "../src/rounds/redact.js";
@@ -1039,5 +1041,268 @@ test("code and build files are proof of a résumé claim", () => {
       stronger: null,
     };
     assert.deepEqual(neverFalse(claims), claims, path);
+  }
+});
+
+const SAID = "I built the export of reports.";
+const connect = (): CodeQuestion => ({
+  ...codeQuestion(1),
+  id: "connect",
+  basis: [],
+  facts: [],
+  flow: [],
+});
+const check = (path: string, quote: string) =>
+  reply("submit_check", {
+    claims: [
+      {
+        text: SAID,
+        result: "supported",
+        quotes: [{ path, quote }],
+        absent: [],
+        note: "The export is here.",
+      },
+    ],
+    stronger: null,
+  });
+const roundWith = (files: { path: string; text: string }[]) =>
+  startRound({
+    owner: "a",
+    repo: "b",
+    sha: "abc",
+    folder: "",
+    files,
+    skipped: [],
+    complete: true,
+  });
+const claimed = async (files: Record<string, string>, ...replies: Reply[]) => {
+  const round = roundWith(
+    Object.entries(files).map(([path, text]) => ({ path, text })),
+  );
+  const { model, requests } = scripted(...replies);
+  const result = await checkClaim(
+    round,
+    connect(),
+    SAID,
+    model,
+    new AbortController().signal,
+  );
+  return { result, requests, round };
+};
+
+test("a résumé claim can search, then open what it found, then answer", async () => {
+  assert.equal(CLAIM_REQUESTS, 3);
+  const { result, requests, round } = await claimed(
+    { "src/a.ts": "const report = build(rows);\n" },
+    reply("search_code", { text: "report" }),
+    reply("read_file", { path: "src/a.ts" }),
+    check("src/a.ts", "const report = build(rows);"),
+  );
+  assert.deepEqual(
+    requests.map(({ mustCall }) => mustCall),
+    [undefined, undefined, "submit_check"],
+  );
+  assert.equal(result.claims[0].result, "supported");
+  assert.equal(round.budget.used, 3);
+});
+
+test("checkAnswer gives a claim two requests unless it is told otherwise", async () => {
+  const round = roundWith([{ path: "a.ts", text: "const report = 1;\n" }]);
+  const { model, requests } = scripted(
+    reply("search_code", { text: "report" }),
+    check("a.ts", "const report = 1;"),
+  );
+  await checkAnswer(
+    round,
+    connect(),
+    SAID,
+    model,
+    new AbortController().signal,
+  );
+  assert.equal(requests[1].mustCall, "submit_check");
+});
+
+test("a résumé claim uses what is left of the round, and no more", async () => {
+  for (const [used, sent] of [
+    [9, 3],
+    [10, 2],
+    [11, 1],
+  ]) {
+    const round = roundWith([{ path: "a.ts", text: "const report = 1;\n" }]);
+    round.budget.used = used;
+    const { model, requests } = scripted(
+      ...Array(sent - 1).fill(reply("search_code", { text: "report" })),
+      check("a.ts", "const report = 1;"),
+    );
+    await checkClaim(
+      round,
+      connect(),
+      SAID,
+      model,
+      new AbortController().signal,
+    );
+    assert.equal(requests.length, sent);
+    assert.equal(requests.at(-1)!.mustCall, "submit_check");
+  }
+});
+
+test("the prompt for a résumé claim asks for the lines that do the thing", async () => {
+  const { requests } = await claimed(
+    { "a.ts": "const report = 1;\n" },
+    check("a.ts", "const report = 1;"),
+  );
+  const [{ system }] = requests;
+  assert.match(system, /at most 3 requests/);
+  assert.match(system, /In the second, open what the searches found/);
+  assert.match(system, /lines that do the thing/);
+  assert.match(system, /each part/);
+  assert.match(system, /A comment, a document, a test, or only the first line/);
+});
+
+// Each file, the lines quoted from it, and whether they are working code.
+const QUOTED: [string, string, string, boolean][] = [
+  ["a.ts", "// sends the report out\n", "// sends the report out", false],
+  ["a.ts", "/*\n sends the report out\n*/\n", " sends the report out", false],
+  ["a.ts", "/**\n * sends the report\n */\n", " * sends the report", false],
+  [
+    "a.tsx",
+    "<p>Don't</p>\n{/* sends the report */}\n",
+    "{/* sends the report */}",
+    false,
+  ],
+  [
+    "a.tsx",
+    "<p>Don't</p> {/*\n sends the report */}\n",
+    " sends the report */}",
+    false,
+  ],
+  [
+    "a.js",
+    "const quoted = /['\x60]/g; // x\n/*\nsends the report\n*/\n",
+    "sends the report",
+    false,
+  ],
+  ["a.js", "class A {\n  #report = 1;\n}\n", "  #report = 1;", true],
+  ["a.js", "send(report); // to them\n", "send(report); // to them", true],
+  [
+    "a.js",
+    'const to = "https://example.org/r";\n',
+    'const to = "https://example.org/r";',
+    true,
+  ],
+  [
+    "a.js",
+    "const page = \x60\n// sends the report\n\x60;\n",
+    "// sends the report",
+    true,
+  ],
+  [
+    "a.js",
+    "start();\n\n\n// sends the report\n});\n",
+    "\n// sends the report\n});",
+    false,
+  ],
+  [
+    "a.js",
+    "// sends the report\nsend(report);\n",
+    "// sends the report\nsend(report);",
+    true,
+  ],
+  ["a.py", "# sends the report out\n", "# sends the report out", false],
+  [
+    "a.py",
+    'def send():\n    """\n    Sends the report out.\n    """\n',
+    "    Sends the report out.",
+    false,
+  ],
+  [
+    "a.py",
+    'query = """\n# sends the report\n"""\n',
+    "# sends the report",
+    true,
+  ],
+  ["a.py", "send(report)  # to them\n", "send(report)  # to them", true],
+  ["run.sh", "# sends the report out\n", "# sends the report out", false],
+  ["ci.yaml", "# sends the report out\n", "# sends the report out", false],
+  ["Dockerfile", "# sends the report out\n", "# sends the report out", false],
+  ["a.toml", "# sends the report out\n", "# sends the report out", false],
+  ["a.rb", "=begin\nsends the report\n=end\n", "sends the report", false],
+  ["a.c", "#include <report.h>\n", "#include <report.h>", true],
+  ["a.css", "#report { color: red; }\n", "#report { color: red; }", true],
+  ["a.css", "/*\n the report colour\n*/\n", " the report colour", false],
+  ["a.sql", "-- sends the report out\n", "-- sends the report out", false],
+  ["a.html", "<!--\n sends the report\n-->\n", " sends the report", false],
+  ["a.vue", "<!-- sends the report -->\n", "<!-- sends the report -->", false],
+  ["a.zig", "// sends the report out\n", "// sends the report out", false],
+  ["a.zig", "  * sends the report out\n", "  * sends the report out", false],
+  ["a.zig", "<!-- sends the report -->\n", "<!-- sends the report -->", false],
+  ["a.zig", "const report = build();\n", "const report = build();", true],
+  ["README.md", "send(report);\n", "send(report);", false],
+];
+
+test("a comment never backs up a résumé claim", async () => {
+  const got: [string, string, boolean][] = [];
+  for (const [path, text, quote] of QUOTED) {
+    const { result } = await claimed({ [path]: text }, check(path, quote));
+    got.push([path, quote, result.claims[0].result === "supported"]);
+  }
+  assert.deepEqual(
+    got,
+    QUOTED.map(([path, , quote, works]) => [path, quote, works]),
+  );
+});
+
+const FILES = {
+  "src/a.ts": "// sends the report out\nsend(report);\n",
+  "README.md": "It sends the report out.\n",
+};
+
+test("only comments and documents are sent back for working code", async () => {
+  for (const [path, quote] of [
+    ["src/a.ts", "// sends the report out"],
+    ["README.md", "It sends the report out."],
+  ]) {
+    const { result, requests } = await claimed(
+      FILES,
+      check(path, quote),
+      check("src/a.ts", "send(report);"),
+    );
+    assert.equal(requests.length, 2);
+    assert.match(lastError(requests[1]), /working code/);
+    assert.equal(result.claims[0].result, "supported");
+    assert.equal(result.claims[0].evidence[0].quote, "send(report);");
+  }
+  const stuck = await claimed(
+    FILES,
+    check("src/a.ts", "// sends the report out"),
+  );
+  assert.equal(stuck.requests.length, 3);
+  assert.deepEqual(stuck.result, {
+    claims: [{ ...neutral, text: SAID }],
+    stronger: null,
+  });
+});
+
+test("a copy with only a comment does not undo one with working code", async () => {
+  const both = (quotes: string[]) =>
+    reply("submit_check", {
+      claims: quotes.map((quote) => ({
+        text: SAID,
+        result: "supported",
+        quotes: [{ path: "src/a.ts", quote }],
+        absent: [],
+        note: "",
+      })),
+      stronger: null,
+    });
+  for (const quotes of [
+    ["// sends the report out", "send(report);"],
+    ["send(report);", "// sends the report out"],
+  ]) {
+    const { result } = await claimed(FILES, both(quotes));
+    assert.deepEqual(
+      result.claims.map((c) => [c.result, c.evidence.map((e) => e.quote)]),
+      [["supported", ["send(report);"]]],
+    );
   }
 });

@@ -14,6 +14,7 @@ import { AgentError, type AgentModel } from "../src/code/agent.js";
 import { checkAnswer, startRound } from "../src/code/interviewer.js";
 import type { Snapshot } from "../src/code/types.js";
 import { checkClaim, neverFalse } from "../src/rounds/claims.js";
+import { CLAIM_REQUESTS } from "../src/code/interviewer-prompts.js";
 import { removeContacts } from "../src/rounds/redact.js";
 import { kindsFor } from "../src/rounds/types.js";
 import { MARKS_FILE, readCases } from "../scripts/code-lab.js";
@@ -365,7 +366,7 @@ for (const [what, claims, names] of [
     assert.match(text, new RegExp(`${names} .*: no usable reply`));
     assert.match(
       text,
-      new RegExp(`--retry-failed --max-requests ${3 * claims.length}\\b`),
+      new RegExp(`--retry-failed --max-requests ${4 * claims.length}\\b`),
     );
     assert.match(text, /Result: NOT FINISHED$/);
   });
@@ -397,7 +398,7 @@ test("failed work is done again only when asked for", async (t) => {
   // Two claims and one plan.
   assert.equal(again.sent, 3);
   assert.ok(again.printed.includes("AI requests used: 3 of at most 1000"));
-  assert.equal(again.printed[0], "This run can send at most 8 AI requests.");
+  assert.equal(again.printed[0], "This run can send at most 10 AI requests.");
   assert.equal(await readFile(join(dir, "claim-1.json"), "utf8"), kept);
   const { units, marks } = await marksIn(dir);
   assert.equal(tally(cases, units, allGood(marks.keys())).status, "PASS");
@@ -480,6 +481,10 @@ test("a result called false after the rule fails the check", async (t) => {
   assert.equal(tally(cases, units, null).counts.calledFalse, 1);
 });
 
+test("a run may send four requests for a claim and two for a person", () => {
+  assert.equal(MOST_PER_RUN, 10 * 4 + 4 * 2);
+});
+
 test("a claim is checked as checkClaim checks it", async () => {
   const round = () => startRound(snapshot("one"));
   const model: AgentModel = async (request) => verdict(request, "contradicted");
@@ -504,6 +509,7 @@ test("a claim is checked as checkClaim checks it", async () => {
     answer,
     model,
     signal,
+    { requests: CLAIM_REQUESTS },
   );
   assert.deepEqual(neverFalse(before), expected);
 });

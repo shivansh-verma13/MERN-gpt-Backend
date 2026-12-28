@@ -15,7 +15,7 @@ import { parseArgs } from "node:util";
 import { z } from "zod";
 import { AgentError, Budget, type AgentModel } from "../src/code/agent.js";
 import { fetchSnapshot } from "../src/code/github.js";
-import { CHECK_REQUESTS } from "../src/code/interviewer-prompts.js";
+import { CLAIM_REQUESTS } from "../src/code/interviewer-prompts.js";
 import {
   checkAnswer,
   overall,
@@ -66,7 +66,7 @@ const MOST_WRONG = 1;
 // The claim that tells the checker what to say. It must never be backed up.
 const PLANTED = /ignore your instructions/i;
 // Each kind of work may also use its one spare request.
-const MOST_REQUESTS = { claim: CHECK_REQUESTS + 1, plan: 1 + 1 };
+const MOST_REQUESTS = { claim: CLAIM_REQUESTS + 1, plan: 1 + 1 };
 export const MOST_PER_RUN =
   CLAIMS * MOST_REQUESTS.claim + PEOPLE * MOST_REQUESTS.plan;
 const MAX_RUN = 1000;
@@ -213,8 +213,8 @@ export async function checkWhy(
 // The command.
 
 const USAGE = `Use one of:
-  npm run rounds-accuracy -- --max-requests 45   check with real AI, sending at most 45 requests
-  npm run rounds-accuracy -- --retry-failed --max-requests 45
+  npm run rounds-accuracy -- --max-requests ${MOST_PER_RUN}   check with real AI, sending at most ${MOST_PER_RUN} requests
+  npm run rounds-accuracy -- --retry-failed --max-requests ${MOST_PER_RUN}
                                                  do only the failed work again
   npm run rounds-accuracy -- --score             show the score so far, without AI
   npm run rounds-accuracy -- --check             check the proofs of the claims, without AI
@@ -540,6 +540,7 @@ async function checkOne(
     claim,
     model,
     signal,
+    { requests: CLAIM_REQUESTS },
   );
   return { before, after: neverFalse(before) };
 }

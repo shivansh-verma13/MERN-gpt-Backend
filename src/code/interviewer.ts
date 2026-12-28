@@ -5,6 +5,7 @@ import {
   CHECK_REQUESTS,
   CHECK_SYSTEM,
   checkInput,
+  CLAIM_SYSTEM,
   leadInput,
   MAX_CLAIMS,
   MAX_CODE,
@@ -536,6 +537,180 @@ const saysNot = (claim: string) =>
 export const DOCUMENT =
   /\.(?:mdx?|markdown|adoc|rst)$|(?<!(?:^|\/)(?:requirements[^/]*|cmakelists))\.txt$|(?:^|\/)(?:readme|licen[cs]e|changelog|contributing|notice|authors)$/i;
 
+// How comments and strings are written, by the kind of file.
+type Syntax = {
+  line: string[];
+  block: [string, string][];
+  quotes: string;
+  // Strings that may run over several lines.
+  long: string[];
+  // Whether a "/" may open a pattern that holds quote marks.
+  patterns?: boolean;
+  // Whether a long string alone on its line only describes, as in Python.
+  docstrings?: boolean;
+};
+
+const SLASHES: Syntax = {
+  line: ["//"],
+  block: [["/*", "*/"]],
+  quotes: "\"'",
+  long: ['"""'],
+};
+const HASH: Syntax = { line: ["#"], block: [], quotes: "\"'", long: [] };
+const MARKUP: Syntax = {
+  line: ["//"],
+  block: [
+    ["<!--", "-->"],
+    ["/*", "*/"],
+  ],
+  quotes: "",
+  long: [],
+};
+const SCRIPT: Syntax = { ...SLASHES, long: ["`"], patterns: true };
+const DASHES: Syntax = { ...SLASHES, line: ["--"], long: [] };
+const KINDS: [RegExp, Syntax][] = [
+  [
+    /(?:^|\/)(?:Dockerfile[^/]*|Makefile|Gemfile|Rakefile|CMakeLists\.txt|requirements[^/]*\.txt)$/i,
+    HASH,
+  ],
+  [/\.(?:[cm]?[jt]sx?)$/i, SCRIPT],
+  [
+    /\.(?:vue|svelte|astro)$/i,
+    { ...SCRIPT, block: [...SCRIPT.block, ["<!--", "-->"]] },
+  ],
+  [/\.go$/i, { ...SLASHES, long: ["`"] }],
+  [/\.(?:java|kts?|c|h|cc|cpp|hpp|cs|swift|scala|dart|rs|proto)$/i, SLASHES],
+  [/\.php$/i, { ...SLASHES, line: ["//", "#"] }],
+  [/\.(?:scss|less)$/i, { ...SLASHES, long: [] }],
+  [/\.css$/i, { ...SLASHES, line: [], long: [] }],
+  [/\.pyi?$/i, { ...HASH, long: ['"""', "'''"], docstrings: true }],
+  [/\.rb$/i, { ...HASH, block: [["=begin", "=end"]] }],
+  [/\.ps1$/i, { ...HASH, block: [["<#", "#>"]] }],
+  [/\.(?:sh|bash|zsh|ya?ml|toml|r|pl|mk|cmake|ini|cfg|env|tf)$/i, HASH],
+  [/\.sql$/i, DASHES],
+  [/\.lua$/i, { ...DASHES, block: [["--[[", "]]"]] }],
+  [/\.(?:html?|xml|svg)$/i, MARKUP],
+];
+const COMMENT_START = /^\s*(?:\/\/|#|\/\*|\*|<!--|--)/;
+const WORD = /[\p{L}\p{N}_]/u;
+// After these a "/" opens a pattern, and does not divide or close a tag.
+const BEFORE_PATTERN = /(?:^|[(,=:[!&|?{;+]|\breturn|\btypeof|\bcase)\s*$/;
+const PATTERN = /\/(?:\\.|\[(?:\\.|[^\]\\])*\]|[^/\\[])+\//y;
+
+// Where a string closes, at or after `from`, passing over escaped marks.
+function closing(line: string, mark: string, from: number) {
+  for (let at = from; at < line.length; at++) {
+    if (line[at] === "\\") at++;
+    else if (line.startsWith(mark, at)) return at;
+  }
+  return -1;
+}
+
+// For each line, whether anything on it is more than a comment or blank.
+function codeLines(path: string, text: string): boolean[] {
+  const lines = text.split("\n").map((line) => line.replace(/\r$/, ""));
+  const syntax = KINDS.find(([kind]) => kind.test(path))?.[1];
+  if (!syntax)
+    return lines.map((line) => WORD.test(line) && !COMMENT_START.test(line));
+
+  // What an earlier line left open.
+  let comment: string | null = null;
+  let string: { mark: string; says: boolean } | null = null;
+  return lines.map((line) => {
+    let code = false;
+    let at = 0;
+    while (at < line.length) {
+      if (comment) {
+        const end = line.indexOf(comment, at);
+        if (end === -1) break;
+        at = end + comment.length;
+        comment = null;
+        continue;
+      }
+      if (string) {
+        const end = closing(line, string.mark, at);
+        const held = line.slice(at, end === -1 ? undefined : end);
+        if (!string.says && WORD.test(held)) code = true;
+        if (end === -1) break;
+        at = end + string.mark.length;
+        string = null;
+        continue;
+      }
+      const here = (mark: string) => line.startsWith(mark, at);
+      // Before the line comments, as "--[[" begins like one.
+      const block = syntax.block.find(([open]) => here(open));
+      if (block) {
+        comment = block[1];
+        at += block[0].length;
+        continue;
+      }
+      // "$#" and "a#b" are not comments.
+      if (
+        syntax.line.some(
+          (mark) =>
+            here(mark) && (mark !== "#" || !at || /\s/.test(line[at - 1])),
+        )
+      )
+        break;
+      const long = syntax.long.find(here);
+      if (long) {
+        const says =
+          !!syntax.docstrings && /^\s*[rbuf]{0,2}$/i.test(line.slice(0, at));
+        string = { mark: long, says };
+        at += long.length;
+        continue;
+      }
+      const char = line[at];
+      // A mark that nothing closes is an apostrophe in text, not a string.
+      if (syntax.quotes.includes(char)) {
+        const end = closing(line, char, at + 1);
+        if (end !== -1) {
+          if (WORD.test(line.slice(at + 1, end))) code = true;
+          at = end + 1;
+          continue;
+        }
+      }
+      if (
+        syntax.patterns &&
+        char === "/" &&
+        line[at + 1] !== ">" &&
+        BEFORE_PATTERN.test(line.slice(0, at))
+      ) {
+        PATTERN.lastIndex = at;
+        if (PATTERN.test(line)) {
+          code = true;
+          at = PATTERN.lastIndex;
+          continue;
+        }
+      }
+      if (WORD.test(char)) code = true;
+      at++;
+    }
+    return code;
+  });
+}
+
+// Whether quoted lines hold working code, in a file that is not a document.
+type Works = (evidence: Evidence) => boolean;
+
+function workingCode({ files }: Snapshot): Works {
+  const read = new Map<string, boolean[]>();
+  return ({ path, from, to }) => {
+    if (DOCUMENT.test(path)) return false;
+    let lines = read.get(path);
+    if (!lines) {
+      const file = files.find((each) => each.path === path);
+      lines = codeLines(path, file?.text ?? "");
+      read.set(path, lines);
+    }
+    return lines.slice(from - 1, to).includes(true);
+  };
+}
+
+// Lines that were quoted, none of which does anything.
+const onlyWords = ({ evidence }: { evidence: Evidence[] }, works?: Works) =>
+  !!works && evidence.length > 0 && !evidence.some(works);
+
 type Read = z.output<typeof checkInput>["claims"][number] & {
   cut: boolean;
   evidence: Evidence[];
@@ -543,7 +718,7 @@ type Read = z.output<typeof checkInput>["claims"][number] & {
 };
 
 // What the model could still put right about a claim.
-function faults(round: Round, claim: Read): string[] {
+function faults(round: Round, claim: Read, works?: Works): string[] {
   if (claim.result === "unsettled") return [];
   const { text, result, cut, evidence, wrong, absent } = claim;
   const unsearched = absent.filter((name) => {
@@ -561,6 +736,10 @@ function faults(round: Round, claim: Read): string[] {
   else if (result === "supported" && !evidence.length && !saysNot(text))
     found.push(
       "it has no quote, and absent alone only backs up a statement that something is missing",
+    );
+  else if (result === "supported" && onlyWords(claim, works))
+    found.push(
+      "its quotes are only comments or documents, which say and do not do; quote lines of working code that do it",
     );
   if (unsearched.length)
     found.push(
@@ -584,7 +763,7 @@ const unsettled = (text: string, note: string, wouldSettle: string): Claim => ({
   wouldSettle,
 });
 
-function judge(round: Round, claim: Read): Claim {
+function judge(round: Round, claim: Read, works?: Works): Claim {
   const { text, result, cut, evidence, wrong, absent } = claim;
   if (result === "unsettled")
     return {
@@ -620,7 +799,7 @@ function judge(round: Round, claim: Read): Claim {
     result === "contradicted"
       ? !wrong.length && evidence.some(({ path }) => !DOCUMENT.test(path))
       : evidence.length || (absent.length && saysNot(text));
-  if (!settled)
+  if (!settled || (result === "supported" && onlyWords(claim, works)))
     return unsettled(
       text,
       "We could not find lines in the code that settle this.",
@@ -645,12 +824,13 @@ function judge(round: Round, claim: Read): Claim {
 
 // A claim backed up with lines needs no copy of it without them, which judging
 // would leave unsettled and so set the two against each other.
-function dropBare(claims: Read[]): Read[] {
-  const bare = ({ result, evidence }: Read) =>
-    result === "supported" && !evidence.length;
+function dropBare(claims: Read[], works?: Works): Read[] {
+  const bare = (claim: Read) =>
+    claim.result === "supported" &&
+    (!claim.evidence.length || onlyWords(claim, works));
   const lined = new Set(
     claims
-      .filter((c) => c.result === "supported" && c.evidence.length && !c.cut)
+      .filter((c) => c.result === "supported" && !bare(c) && !c.cut)
       .map((c) => keyOf(c.text)),
   );
   return claims.filter((c) => !bare(c) || !lined.has(keyOf(c.text)));
@@ -710,11 +890,17 @@ export async function checkAnswer(
   answer: string,
   model: AgentModel,
   signal: AbortSignal,
+  options: { requests?: number } = {},
 ): Promise<CheckedAnswer> {
   const { budget } = round;
+  // The connecting question asks about a line of a résumé. Only lines of
+  // working code back such a claim.
+  const resume = question.id === "connect";
+  const works = resume ? workingCode(round.snapshot) : undefined;
+  const { requests = CHECK_REQUESTS } = options;
   const said = readAnswer(answer);
   const tools = createTools(round.snapshot, round.ledger);
-  const last = Math.min(budget.used + CHECK_REQUESTS, budget.limit);
+  const last = Math.min(budget.used + requests, budget.limit);
   // The check we asked the model to correct, in case the correction fails.
   const kept: { check?: CheckedAnswer } = {};
 
@@ -737,13 +923,15 @@ export async function checkAnswer(
         // Only a supported claim may rest on something missing.
         absent: claim.result === "supported" ? filled(claim.absent) : [],
       };
-      reasons.push(...faults(round, each));
+      reasons.push(...faults(round, each, works));
       read.push(each);
     }
 
     const shown = find(round, stronger?.quotes ?? []);
     const better = clean(tidy(stronger?.text ?? "", shown.evidence));
-    const claimed = merge(dropBare(read).map((claim) => judge(round, claim)));
+    const claimed = merge(
+      dropBare(read, works).map((claim) => judge(round, claim, works)),
+    );
     const check: CheckedAnswer = {
       claims: [...leftOut(kept.check?.claims ?? [], claimed), ...claimed],
       stronger:
@@ -765,7 +953,7 @@ export async function checkAnswer(
     const check = await runAgent({
       model,
       budget,
-      maxRequests: CHECK_REQUESTS,
+      maxRequests: requests,
       // The spare is for replies that can't be used at all, not for corrections.
       spare: {
         get left() {
@@ -775,7 +963,7 @@ export async function checkAnswer(
           round.spare.left = left;
         },
       },
-      system: CHECK_SYSTEM,
+      system: resume ? CLAIM_SYSTEM : CHECK_SYSTEM,
       prompt: labelled(
         "Check the person's answer to this question. Below are the question, the code it was based on, the interviewer's own notes, the files involved, the repo's file list and the answer.",
         {

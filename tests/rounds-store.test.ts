@@ -571,6 +571,87 @@ for (const [name, open] of stores) {
     assert.equal(await used(store, "__writer_budget"), 2);
   });
 
+  test(`${name}: a failed give-back in a refusal or undo is logged by share name only`, async (t) => {
+    const logs: string[] = [];
+    t.mock.method(console, "log", (line: string) => void logs.push(line));
+    const store = await open();
+    const { mine } = await started(store, "secret-account", true);
+    const allowance = createAllowance(store, {
+      ...limits,
+      codeDailyLimit: 24,
+    });
+    failing(t, store, ["__code_round:other-secret", "__writer_budget"]);
+    // A refused start, then a reserveMore that can't be saved.
+    assert.equal(
+      await createAllowance(store, {
+        ...limits,
+        codeDailyLimit: 11,
+      }).startRound("other-secret", day, true),
+      "site",
+    );
+    t.mock.method(store, "update", async () => false);
+    await assert.rejects(
+      allowance.reserveMore(mine, day, { main: 1, writer: 1 }),
+      /kept changing/,
+    );
+    assert.deepEqual(
+      logs.map((line) => JSON.parse(line)),
+      ["account", "writer", "writer"].map((share) => ({
+        event: "give_back_failed",
+        share,
+      })),
+    );
+  });
+
+  test(`${name}: reserveMore brings an old copy up to date in every field`, async () => {
+    const store = await open();
+    const { allowance, mine } = await started(store, "a", true);
+    const stale = structuredClone(mine);
+    await store.update("code_rounds", mine.id, {}, {
+      status: "stopped",
+      stopReason: "ai_busy",
+      requestsUsed: 3,
+      steps: [{ text: "Opened a file", at: day }],
+      version: 1,
+    } as Partial<CodeRound>);
+    assert.equal(
+      await allowance.reserveMore(stale, day, { main: 0, writer: 1 }),
+      "ok",
+    );
+    assert.deepEqual(stale, await store.get("code_rounds", mine.id));
+  });
+
+  test(`${name}: reserveMore settles the old day before taking from the new one`, async (t) => {
+    const store = await open();
+    const { allowance, mine } = await started(store, "a", true);
+    const calls: string[] = [];
+    const reserve = store.reserveMany.bind(store);
+    const giveBack = store.giveBack.bind(store);
+    t.mock.method(
+      store,
+      "reserveMany",
+      async (...args: Parameters<Store["reserveMany"]>) => {
+        calls.push(`take ${args[1]}`);
+        return reserve(...args);
+      },
+    );
+    t.mock.method(
+      store,
+      "giveBack",
+      async (...args: Parameters<Store["giveBack"]>) => {
+        calls.push(`give ${args[1]}`);
+        return giveBack(...args);
+      },
+    );
+    await allowance.reserveMore(mine, "2026-10-05", { main: 2, writer: 1 });
+    assert.deepEqual(calls, [
+      `give ${day}`,
+      `give ${day}`,
+      "take 2026-10-05",
+      "take 2026-10-05",
+    ]);
+  });
+
   test(`${name}: daily counts add up and come back by day`, async () => {
     const store = await open();
     await Promise.all(

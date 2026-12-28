@@ -1,5 +1,5 @@
 import type { AgentModel, Budget } from "../code/agent.js";
-import type { CheckedAnswer, CodeQuestion } from "../code/interviewer.js";
+import type { CheckedAnswer, CodeQuestion, Lead } from "../code/interviewer.js";
 import type { Ledger } from "../code/tools.js";
 import type { IntegrityEvent } from "../interview.js";
 
@@ -45,7 +45,7 @@ export type CodeRound = {
   stopReason: string | null;
   beatAt: string;
   steps: { text: string; at: string }[];
-  leads: unknown[] | null;
+  leads: Lead[] | null;
   ledger: Ledger;
   codeQuestions: CodeQuestion[];
   questions: RoundQuestion[];

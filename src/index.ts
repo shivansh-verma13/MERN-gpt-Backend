@@ -1,3 +1,4 @@
+import { settleStaleInBackground } from "./rounds/job.js";
 import { initializeRuntime } from "./runtime.js";
 const { app, store, live, useMongo } = await initializeRuntime();
 const server = app.listen(Number(process.env.PORT) || 5002, "0.0.0.0", () =>
@@ -9,6 +10,8 @@ const server = app.listen(Number(process.env.PORT) || 5002, "0.0.0.0", () =>
     }),
   ),
 );
+// Rounds that an earlier process left half prepared.
+settleStaleInBackground(store);
 for (const sig of ["SIGINT", "SIGTERM"])
   process.on(sig, () => {
     const timer = setTimeout(() => process.exit(1), 10000);

@@ -74,6 +74,21 @@ export function createAllowance(store: Store, limits: Limits) {
   const entriesOf = (steps: Step[]) =>
     steps.map(([, key, amount]) => ({ key, amount }));
 
+  // Undoes what a refusal or a fault leaves behind. A key can hold an account
+  // id, so only the share is named.
+  async function undo(day: string, steps: Step[]) {
+    const given = steps.filter(([, , amount]) => amount > 0);
+    const results = await giveAll(day, entriesOf(given));
+    for (const [index, { status }] of results.entries())
+      if (status === "rejected")
+        console.log(
+          JSON.stringify({
+            event: "give_back_failed",
+            share: given[index][0],
+          }),
+        );
+  }
+
   // Takes every step or none of them.
   async function take(day: string, steps: Step[]): Promise<Reservation> {
     const taken: Step[] = [];
@@ -89,10 +104,10 @@ export function createAllowance(store: Store, limits: Limits) {
         taken.push(step);
       }
     } catch (error) {
-      await giveAll(day, entriesOf(taken));
+      await undo(day, taken);
       throw error;
     }
-    if (refused !== "ok") await giveAll(day, entriesOf(taken));
+    if (refused !== "ok") await undo(day, taken);
     return refused;
   }
 
@@ -224,7 +239,7 @@ export function createAllowance(store: Store, limits: Limits) {
           "The round kept changing, so no more AI requests were set aside.",
         );
       } catch (error) {
-        if (giveBack) await giveAll(day, entriesOf(steps));
+        if (giveBack) await undo(day, steps);
         throw error;
       }
     },

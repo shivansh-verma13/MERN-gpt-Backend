@@ -13,19 +13,24 @@ const WEB_ADDRESS = new RegExp(
   "gi",
 );
 const PROFILE = new RegExp(
-  String.raw`\b(?:linkedin|github|gitlab)\.com(?![\p{L}\p{N}-])(?:${PATH})?`,
+  String.raw`\b(?:linkedin|github|gitlab)\.com${PATH}`,
   "giu",
 );
 // Without "https", only a known ending in lower case counts, so that
-// "ASP.NET", "B.Tech" and "Node.js" stay.
+// "ASP.NET", "B.Tech" and "Node.js" stay. Without a path as well, a capital
+// letter shows a name, such as "Booking.com".
 const ENDINGS =
   "com|org|net|edu|gov|in|io|dev|me|ai|app|co|uk|us|au|ca|de|fr|nl|sg|ae|xyz|tech|site|online|info|biz|design|studio|blog|gg";
 const DOMAIN = new RegExp(
-  String.raw`(?<![\p{L}\p{N}@./-])((?:[\p{L}\p{N}][\p{L}\p{N}-]*\.)+(?:${ENDINGS}))(?![\p{L}\p{N}-]|\.[\p{Ll}\p{N}])(?:${PATH})?`,
+  String.raw`(?<![\p{L}\p{N}@./-])((?:[\p{L}\p{N}][\p{L}\p{N}-]*\.)+(?:${ENDINGS}))(?![\p{L}\p{N}-]|\.[\p{Ll}\p{N}])(${PATH})?`,
   "gu",
 );
 // Names of tools that are written like addresses.
-const TOOLS = new Set(["socket.io", "asp.net", "ado.net", "vb.net"]);
+const TOOLS = new Set(
+  "socket.io asp.net ado.net vb.net java.io draw.io fly.io quay.io k6.io sentry.io snyk.io codepen.io crates.io huggingface.co character.ai perplexity.ai together.ai otter.ai x.ai diagrams.net monday.com make.com booking.com amazon.com salesforce.com zoho.com auth0.com naukri.com flipkart.com".split(
+    " ",
+  ),
+);
 
 const GAP = String.raw`[ .\u00a0\u2010-\u2013-]`;
 // Any run of digit groups that could hold a phone number.
@@ -34,6 +39,10 @@ const NUMBERS = new RegExp(
   "gu",
 );
 const MONEY = /(?:[₹$€£¥]|\b(?:rs|inr|usd|eur|gbp)\b\.?)\s*$/i;
+// Numbers followed by what they count, or listed as IDs, are not phone numbers.
+const COUNTED =
+  /^\+?[ \t]*(?:(?:daily|monthly|active|unique|new|total|paying|registered)[ \t]+)?(?:users|rows|events|requests|records|customers|downloads|visitors|views|orders|transactions|patients|students|members|installs|clicks|lines|files|items|documents|subscribers|followers|sales|units|tickets|queries|hits|impressions|sessions|devices|products|accounts)\b/i;
+const IDS = /\bIDs\b[\s:#]*$/;
 
 // Only the usual ways of writing a phone number, so that dates, year ranges,
 // amounts and versions stay.
@@ -83,14 +92,14 @@ function removePhones(run: string, offset: number, all: string) {
     for (let j = last; j >= i; j--) {
       const to = groups[j].index + groups[j][0].length;
       const text = run.slice(from, to);
-      const after = all.slice(offset + to, offset + to + 2);
+      const after = all.slice(offset + to, offset + to + 30);
+      const before = all.slice(Math.max(0, offset + from - 12), offset + from);
       if (
         /^(?:[\p{L}\p{N}_%]|:\p{N})/u.test(after) ||
         (text.includes(".") && /^\.\d/.test(after)) ||
-        !isPhone(
-          text,
-          all.slice(Math.max(0, offset + from - 12), offset + from),
-        )
+        COUNTED.test(after) ||
+        IDS.test(before) ||
+        !isPhone(text, before)
       )
         continue;
       out += run.slice(done, from) + REMOVED;
@@ -107,10 +116,11 @@ export function removeContacts(text: string): string {
     .replace(EMAIL, REMOVED)
     .replace(WEB_ADDRESS, REMOVED)
     .replace(PROFILE, REMOVED)
-    .replace(DOMAIN, (address: string, domain: string) =>
-      TOOLS.has(domain.toLowerCase()) || !/\p{L}.*\./u.test(domain)
-        ? address
-        : REMOVED,
-    )
+    .replace(DOMAIN, (address: string, domain: string, path?: string) => {
+      // Such as "2.in", which is no address.
+      if (!/\p{L}.*\./u.test(domain)) return address;
+      const name = /^\p{Lu}/u.test(domain) || TOOLS.has(domain.toLowerCase());
+      return !path && name ? address : REMOVED;
+    })
     .replace(NUMBERS, removePhones);
 }

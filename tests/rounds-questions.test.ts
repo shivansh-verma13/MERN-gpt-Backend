@@ -200,6 +200,34 @@ test("removeContacts keeps dates, ranges, amounts, percentages and versions", ()
     assert.equal(removeContacts(kept), kept);
 });
 
+test("removeContacts keeps company and tool names", () => {
+  for (const kept of [
+    "Draw.io, Monday.com, java.io and Make.com",
+    "Worked at Booking.com and Amazon.com",
+    "java.io, draw.io, fly.io, socket.io and monday.com",
+  ])
+    assert.equal(removeContacts(kept), kept);
+  for (const link of ["asha.dev", "asha.dev/work", "Asha.dev/work"])
+    assert.equal(removeContacts(`See ${link} now`), "See [removed] now", link);
+});
+
+test("removeContacts keeps counts", () => {
+  for (const kept of [
+    "+12000000 users",
+    "+10 000 000 rows",
+    "1234567890 events",
+    "Served 9876543210 requests and 1234567890+ records",
+    "9000000001 downloads, 9000000001 daily customers",
+    "Order IDs 75000-99999",
+    "1 ".repeat(5000),
+  ])
+    assert.equal(removeContacts(kept), kept);
+  assert.equal(
+    removeContacts("Phone 9876543210\nCustomers: many"),
+    "Phone [removed]\nCustomers: many",
+  );
+});
+
 test("removeContacts run twice changes nothing more", () => {
   const once = removeContacts(resume);
   assert.equal(removeContacts(once), once);
@@ -255,6 +283,36 @@ test("a quote of a removed contact is refused", async () => {
   const { model } = scripted(plan(...resumePlan("asha.k@mail.com")));
   await assert.rejects(
     planQuestions(resumeRound(), [], spending(model)),
+    invalid,
+  );
+});
+
+test("a quote is a few words from one line", async () => {
+  const many = "word ".repeat(50).trim();
+  const given = `${resume}\n${many}`;
+  for (const quote of [
+    "a",
+    "triage",
+    "desk for two years.\nTrained 12",
+    given,
+    many,
+    "[removed]",
+    "[removed], [removed]",
+    "Asha, [removed]",
+  ]) {
+    const { model, requests } = scripted(plan(...resumePlan(quote)));
+    await assert.rejects(
+      planQuestions(input({ resume: given }), [], spending(model)),
+      invalid,
+      quote,
+    );
+    assert.match(lastError(requests[1]), /Question 1.*quote/);
+  }
+  const jobQuote = scripted(
+    plan(item("What would you do first?", "triage"), three[1], three[2]),
+  );
+  await assert.rejects(
+    planQuestions(input({ job }), [], spending(jobQuote.model)),
     invalid,
   );
 });
@@ -360,6 +418,53 @@ test("the connecting question gets a code question of its own", async () => {
     from: "resume",
     quote: "Trained 12 new starters on handover.",
   });
+});
+
+test("the connecting question is never written blind", async () => {
+  const { model, requests } = scripted(plan(...resumePlan().slice(0, 2)));
+  const list = await planQuestions(
+    input({ resume, repo }),
+    [code[0]],
+    spending(model),
+  );
+  assert.deepEqual(
+    list.map(({ n, kind }) => [n, kind]),
+    [
+      [1, "resume"],
+      [2, "code"],
+      [3, "connect"],
+    ],
+  );
+  assert.deepEqual(material(requests[0]).code, [
+    {
+      question: "Code question 1?",
+      facts: ["Fact 1."],
+      quotes: [{ path: "src/a.ts", quote: "const a1 = 1;" }],
+    },
+  ]);
+});
+
+test("the single role question of a mixed round is on judgement", async () => {
+  const withResume = scripted(plan(...resumePlan()));
+  await planQuestions(resumeRound(), [], spending(withResume.model));
+  assert.match(
+    prompt(withResume.requests[0]),
+    /3\. Write one question on judgement/,
+  );
+  const withCode = scripted(plan(three[0]));
+  const list = await planQuestions(
+    input({ repo }),
+    code,
+    spending(withCode.model),
+  );
+  assert.deepEqual(
+    list.map(({ n }) => n),
+    [1, 2, 3],
+  );
+  assert.match(
+    prompt(withCode.requests[0]),
+    /1\. Write one question on judgement/,
+  );
 });
 
 test("too few code questions is refused before any request", async () => {
@@ -517,6 +622,75 @@ test("a stronger answer with a number the person never said is dropped", async (
       stronger,
       stronger,
     );
+});
+
+const long = "I ran the ward rota and I kept the handover notes for the team.";
+const kept = async (said: string, stronger: string) =>
+  (await coached({ stronger }, said).done).stronger;
+
+test("an invented quantity in words drops the stronger answer", async () => {
+  for (const stronger of [
+    "I helped thousands of patients.",
+    "I halved waiting times and doubled cover.",
+    "I saved a dozen hours, down to one hour.",
+    "I tripled the cover.",
+    "I checked the notes twice.",
+    "I helped hundreds of families.",
+    "I saved lakhs.",
+    "I reached tens of them.",
+    "I ran it with half the staff.",
+    "I had zero complaints.",
+    "I wrote one rota.",
+    "I cut the wait by ４０%.",
+  ])
+    assert.equal(await kept(long, stronger), null, stronger);
+});
+
+test("neighbouring number words are read as one number", async () => {
+  for (const [said, stronger] of [
+    ["I led five nurses for a hundred days.", "I led five hundred nurses."],
+    ["I ran 20 wards with 5 staff.", "I ran twenty-five wards."],
+    ["I saw wards 3,12 and 14.", "I saw 312 wards."],
+    ["I saw 10 wards.", "I saw 10k wards."],
+    ["I saw 2 wards.", "I saw 2 million wards."],
+  ])
+    assert.equal(await kept(said, stronger), null, stronger);
+  for (const [said, stronger] of [
+    ["I ran twenty-five wards.", "I ran 25 wards."],
+    ["I ran 25 wards.", "I ran twenty five wards."],
+    ["We raised 2 million.", "We raised 2,000,000."],
+    ["We raised 2,000,000.", "We raised two million."],
+    ["We saw five hundred and five people.", "We saw 505 people."],
+    ["We saved 2 lakhs.", "We saved 2,00,000."],
+    ["We saved 2 crore 40 lakh.", "We saved 2,40,00,000."],
+    ["We saved 2,40,00,000.", "We saved two crore forty lakh."],
+    ["We saved 3000000000.", "We saved three thousand million."],
+    ["I saw wards 3,12 and 14.", "I saw wards 3, 12 and 14."],
+    ["I led ４０ people.", "I led 40 people."],
+    ["We helped thousands of patients.", "Thousands of patients got help."],
+    ["I halved the wait.", "The wait was cut in half."],
+    ["It took one hour.", "It took 1 hour."],
+    [long, "No one else did it, so I took one of the shifts."],
+  ])
+    assert.equal(await kept(said, stronger), stronger, stronger);
+});
+
+test("praise quotes whole words, at least two of them", async () => {
+  const said =
+    "I didn't wait, I added a checklist for the night team that week.";
+  const praise = (quote: string) => ({ quote, why: "You acted." });
+  const { done } = coached(
+    {
+      worked: ["checklist", "ded a checklist", "a check", "I didn", "a"]
+        .map(praise)
+        .concat(praise("I added a checklist"), praise("didn't wait,")),
+    },
+    said,
+  );
+  assert.deepEqual(
+    (await done).worked.map(({ quote }) => quote),
+    ["I added a checklist", "didn't wait,"],
+  );
 });
 
 test("a ten-word off-topic answer gets no praise and at least one missing point", async () => {

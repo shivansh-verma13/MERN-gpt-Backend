@@ -15,6 +15,7 @@ export type { Spend };
 
 // Short enough to be read aloud.
 const MAX_QUESTION = 300;
+const MAX_QUOTE = 200;
 
 type Written = Exclude<Kind, "code">;
 
@@ -38,7 +39,7 @@ Rules:
 - All questions are different, from each other and from any already asked.
 - Fit the questions to the role. Don't assume what field it is in.
 - Never suggest that something the person says about themselves is untrue.
-- A quote is copied character for character from the résumé or job description, a short part of one line. Never quote "[removed]" on its own.`;
+- A quote is copied character for character from the résumé or job description, from two words to ${MAX_QUOTE} characters of one line. "[removed]" is not one of the words.`;
 
 const submitPlan: ToolDefinition = {
   name: "submit_plan",
@@ -77,6 +78,25 @@ const NAMES = { resume: "résumé", job: "job description" };
 const same = (text: string) =>
   text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
 
+// A few words from one line, which says what a question is about.
+function isQuote(quote: string) {
+  const words = quote
+    .replaceAll("[removed]", " ")
+    .split(/\s+/)
+    .filter((word) => /[\p{L}\p{N}]/u.test(word));
+  return (
+    words.length >= 2 &&
+    quote.length <= MAX_QUOTE &&
+    !/[\r\n\u2028\u2029]/.test(quote)
+  );
+}
+
+const notes = ({ text, facts, basis }: CodeQuestion) => ({
+  question: text,
+  facts,
+  quotes: basis.map(({ path, quote }) => ({ path, quote })),
+});
+
 export async function planQuestions(
   input: RoundInput,
   code: CodeQuestion[],
@@ -93,7 +113,8 @@ export async function planQuestions(
   const used = code.slice(0, needed);
 
   const wanted = kinds.filter((kind) => kind !== "code");
-  const allRole = wanted.length === ROLE_STYLES.length;
+  const allRole = kinds.every((kind) => kind === "role");
+  const connects = kinds.includes("connect");
   const briefs = wanted.map((kind, i) => {
     const what = kind === "role" ? ROLE_STYLES[allRole ? i : 1] : BRIEFS[kind];
     const from = sourceFor(kind, job);
@@ -115,13 +136,12 @@ export async function planQuestions(
       ...(job.trim() && { job }),
       ...(resume.trim() && { resume }),
       ...(used.length && { alreadyAsked: used.map(({ text }) => text) }),
-      ...(code.length > needed && {
-        otherCode: code.slice(needed).map(({ text, facts, basis }) => ({
-          question: text,
-          facts,
-          quotes: basis.map(({ path, quote }) => ({ path, quote })),
-        })),
-      }),
+      // A connecting question is about the code, so it is shown all there is.
+      ...(connects && { code: code.map(notes) }),
+      ...(!connects &&
+        code.length > needed && {
+          otherCode: code.slice(needed).map(notes),
+        }),
     },
     submit: submitPlan,
     accept(args) {
@@ -141,8 +161,10 @@ export async function planQuestions(
         seen.add(same(text));
         if (from) {
           const source = from === "job" ? job : resume;
-          if (!same(quote.replaceAll("[removed]", "")))
-            fail(`it needs a quote from the ${NAMES[from]}`);
+          if (!isQuote(quote))
+            fail(
+              `it needs a quote from the ${NAMES[from]}, two words to ${MAX_QUOTE} characters of one line`,
+            );
           else if (!source.includes(quote))
             fail(`its quote is not exact words from the ${NAMES[from]}`);
         }

@@ -604,6 +604,38 @@ test('neverFalse turns "contradicted" into "unsettled"', () => {
   assert.deepEqual(neverFalse(fine), fine);
 });
 
+const doubt: CheckedAnswer["claims"][number] = {
+  text: "It is signed",
+  result: "unsettled",
+  evidence: [{ path: "src/a.ts", from: 1, to: 1, quote: "const a = 1;" }],
+  note: "The code does the opposite.",
+  wouldSettle: "Proof that the code does not do the opposite.",
+};
+const neutral = {
+  text: "It is signed",
+  result: "unsettled",
+  evidence: [],
+  note: "I couldn't find this in the repo.",
+  wouldSettle: "The lines of code that show this.",
+};
+
+test("neverFalse keeps the wording of every doubt neutral", () => {
+  const result = neverFalse({ claims: [doubt], stronger: checked.stronger });
+  assert.deepEqual(result, { claims: [neutral], stronger: null });
+  assert.doesNotMatch(JSON.stringify(result), /opposite/);
+});
+
+test("neverFalse keeps a better answer only when every claim is supported", () => {
+  const supported = checked.claims[1];
+  const mixed = neverFalse({
+    claims: [supported, doubt],
+    stronger: checked.stronger,
+  });
+  assert.deepEqual(mixed, { claims: [supported, neutral], stronger: null });
+  const all = { claims: [supported, supported], stronger: checked.stronger };
+  assert.deepEqual(neverFalse(all), all);
+});
+
 test("checkClaim never gives back contradicted", async () => {
   const line = "const stored = plainText;";
   const round = startRound({

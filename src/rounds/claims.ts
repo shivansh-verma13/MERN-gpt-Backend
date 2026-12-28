@@ -6,24 +6,24 @@ import {
   type Round,
 } from "../code/interviewer.js";
 
-// A résumé claim is never called false: the repo may not be all of the work.
+// A résumé claim is never called false: the repo may not be all of the work. So a
+// doubt says nothing of the model's own, in its note or anywhere else.
 export function neverFalse(checked: CheckedAnswer): CheckedAnswer {
-  if (!checked.claims.some(({ result }) => result === "contradicted"))
-    return checked;
+  const backed = checked.claims.every(({ result }) => result === "supported");
   return {
     claims: checked.claims.map((claim) =>
-      claim.result === "contradicted"
-        ? {
+      claim.result === "supported"
+        ? claim
+        : {
             text: claim.text,
             result: "unsettled",
             evidence: [],
             note: "I couldn't find this in the repo.",
             wouldSettle: "The lines of code that show this.",
-          }
-        : claim,
+          },
     ),
-    // A better answer written from the code could say the claim is false.
-    stronger: null,
+    // A better answer written from the code could say a doubted claim is false.
+    stronger: backed ? checked.stronger : null,
   };
 }
 

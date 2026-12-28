@@ -668,13 +668,23 @@ test("a 429 is quota and is not retried", async (t) => {
   assert.match(await failure(t, refusal(429), "quota"), /for test-model .*429/);
 });
 
-test("a 429 carries the name of the model that ran out", async (t) => {
-  network(t, refusal(429));
-  await assert.rejects(
-    ask(),
-    (error) => error instanceof AgentError && error.model === "test-model",
-  );
-});
+const failures: [string, Parameters<typeof network>[1]][] = [
+  ["a 429", refusal(429)],
+  ["a server error", refusal(503)],
+  ["a network failure", () => Promise.reject(new TypeError("fetch failed"))],
+  [
+    "a blocked request",
+    () => json({ promptFeedback: { blockReason: "SAFETY" } }),
+  ],
+];
+for (const [what, respond] of failures)
+  test(`${what} carries the name of the model`, async (t) => {
+    network(t, respond);
+    await assert.rejects(
+      ask(),
+      (error) => error instanceof AgentError && error.model === "test-model",
+    );
+  });
 
 test("a server error is unavailable and is not retried", async (t) => {
   assert.match(await failure(t, refusal(503), "unavailable"), /503/);

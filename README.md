@@ -87,6 +87,7 @@ The web app holds **no provider keys**. Set these in the API's `.env`, and never
 | `MONGODB_URL`, `MONGODB_DB` | Needed for real accounts; use a dedicated database (`interview_lab_v1`). MongoDB 4.4 or newer |
 | `AI_PROVIDER` | `demo` (default), `gemini` or `openai` |
 | `GEMINI_API_KEY`, `GEMINI_MODEL` | Server key; model defaults to `gemini-3.5-flash-lite` |
+| `GEMINI_WRITER_MODEL` | Writes the code interviewer's questions, for `npm run code-round` and `npm run accuracy`; defaults to `gemini-3.8-flash` |
 | `OPENAI_API_KEY`, `OPENAI_MODEL` | Optional; model defaults to `gpt-4o-mini` |
 | `AI_DAILY_LIMIT` | Practice requests per account per day, default 10 |
 | `AI_GLOBAL_DAILY_LIMIT` | Live AI requests per day for everyone, default 30 |

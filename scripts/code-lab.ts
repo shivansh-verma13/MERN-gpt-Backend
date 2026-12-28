@@ -313,6 +313,8 @@ export function limitModel(models: Models, max: number, clock: Clock) {
         if (error instanceof AgentError && error.code === "invalid_output")
           limited.refused = true;
         else limited.failure = { error };
+        if (writing && error instanceof AgentError && error.code === "quota")
+          limited.writerOut = true;
         throw error;
       }
     };
@@ -321,6 +323,8 @@ export function limitModel(models: Models, max: number, clock: Clock) {
     written: 0,
     failure: undefined as { error: unknown } | undefined,
     refused: false,
+    // The writer has run out of requests, though the reader may not have.
+    writerOut: false,
     reader: limit(models.reader, false),
     writer: limit(models.writer, true),
   };
@@ -747,8 +751,11 @@ export async function runAccuracy({
 
   const tooBig = new Set<UnitRef["kind"]>();
 
+  let stopped: string | undefined;
   for (const ref of all) {
     if (units.has(ref.id)) continue;
+    // Only preparing needs the writer, so the answers can still be checked.
+    if (ref.kind === "prepare" && limited.writerOut) continue;
     // A unit that might not fit is left for later, so no request is wasted.
     const left = maxRequests - limited.used;
     if (MOST_REQUESTS[ref.kind] > left) {
@@ -769,10 +776,18 @@ export async function runAccuracy({
       const ending = unit.failed ? `, but it failed: ${unit.failed}` : "";
       print(`Done: ${ref.id} (requests: ${unit.requests})${ending}`);
     } catch (error) {
-      print(`Stopped at ${ref.id}, which was not saved. ${explain(error)}`);
+      stopped = `Stopped at ${ref.id}, which was not saved. ${explain(error)}`;
+      if (ref.kind === "prepare" && limited.writerOut) {
+        // The next unit must not be refused for this one's failure.
+        limited.failure = undefined;
+        continue;
+      }
+      print(stopped);
+      stopped = undefined;
       break;
     }
   }
+  if (stopped) print(stopped);
 
   await writeQuestions(dir, cases, units, print);
   const finished = units.size === all.length;

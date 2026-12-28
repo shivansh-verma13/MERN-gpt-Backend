@@ -16,6 +16,7 @@ import {
   checkCases,
   explain,
   fingerprint,
+  labModels,
   limitModel,
   linesMatch,
   listUnits,
@@ -159,6 +160,24 @@ async function folder(t: { after(fn: () => Promise<void>): void }) {
   return dir;
 }
 
+// The two models apart, so that asking the wrong one can't go unnoticed.
+function pair(
+  answer: (request: Request, sent: number) => Reply,
+  asked: string[] = [],
+) {
+  let sent = 0;
+  const fake =
+    (who: "reader" | "writer"): AgentModel =>
+    async (request) => {
+      const last = request.tools.at(-1)!.name;
+      asked.push(`${who} ${last}`);
+      assert.equal(last === "submit_questions", who === "writer", who);
+      if (who === "writer") assert.equal(request.tools.length, 1);
+      return answer(request, ++sent);
+    };
+  return { reader: fake("reader"), writer: fake("writer") };
+}
+
 async function run(
   dir: string,
   answer: (request: Request, sent: number) => Reply,
@@ -166,19 +185,19 @@ async function run(
   loading = load,
 ) {
   const printed: string[] = [];
+  const asked: string[] = [];
   let sent = 0;
   const finished = await runAccuracy({
     cases,
     dir,
-    reader: async (request) => answer(request, ++sent),
-    writer: async (request) => answer(request, ++sent),
+    ...pair((request) => answer(request, ++sent), asked),
     modelName: "fake",
     maxRequests,
     load: loading,
     clock: clock(),
     print: (text) => printed.push(text),
   });
-  return { finished, sent, printed: printed.join("\n") };
+  return { finished, sent, asked, printed: printed.join("\n") };
 }
 
 // The prepared cases.
@@ -425,6 +444,11 @@ test("a full run saves 25 units, and the next one asks nothing", async (t) => {
     first.printed,
     /\b5 of them to the writer.*20 a day.*5 a minute/,
   );
+  const count = (what: string) =>
+    first.asked.filter((each) => each === what).length;
+  assert.equal(count("reader submit_reading"), 5);
+  assert.equal(count("writer submit_questions"), 5);
+  assert.equal(count("reader submit_check"), 20);
   const again = await run(dir, good);
   assert.equal(again.sent, 0);
   assert.equal(again.finished, true);
@@ -467,13 +491,13 @@ for (const code of ["quota", "unavailable", "budget"] as const)
   test(`${code} stops the run without saving that unit`, async (t) => {
     const dir = await folder(t);
     const failing = (request: Request, sent: number) => {
-      if (sent < 8) return good(request);
+      if (sent < 7) return good(request);
       const error = new AgentError(code, SECRET);
       error.cause = new Error(SECRET);
       throw error;
     };
     const stopped = await run(dir, failing);
-    assert.equal(stopped.sent, 8);
+    assert.equal(stopped.sent, 7);
     assert.equal(stopped.finished, false);
     assert.match(stopped.printed, new RegExp(`\\(${code}\\)`));
     assert.match(stopped.printed, /same command/i);
@@ -483,6 +507,35 @@ for (const code of ["quota", "unavailable", "budget"] as const)
     assert.equal(rest.sent, 24);
     assert.equal(rest.finished, true);
   });
+
+test("the writer running out leaves the questions, not the answers", async (t) => {
+  const dir = await folder(t);
+  const stopped = await run(dir, (request, sent) => {
+    if (sent !== 4) return good(request);
+    const error = new AgentError("quota", SECRET);
+    error.model = "the-writer";
+    throw error;
+  });
+  assert.equal(stopped.finished, false);
+  // One repo prepared, one stopped, and then every answer.
+  assert.equal(stopped.sent, 24);
+  assert.match(
+    stopped.printed,
+    /Stopped at prepare-two, which was not saved\. .*for the-writer \(quota\)/,
+  );
+  assert.equal(stopped.printed.match(/Stopped at/g)?.length, 1);
+  assert.match(stopped.printed, /21 of 25.*same command/i);
+  assert.equal(stopped.printed.includes(SECRET), false);
+  const saved = [...(await readResults(dir, cases, "fake")).keys()];
+  assert.equal(saved.length, 21);
+  assert.deepEqual(
+    saved.filter((id) => id.startsWith("prepare-")),
+    ["prepare-one"],
+  );
+  const rest = await run(dir, good);
+  assert.equal(rest.sent, 8);
+  assert.equal(rest.finished, true);
+});
 
 test("a check cut off by the quota is not saved as a result", async (t) => {
   const dir = await folder(t);
@@ -716,11 +769,47 @@ test("saved results that could not have come from the run are refused", async (t
   assert.equal((await readResults(dir, cases, "fake")).size, 25);
 });
 
-test("a model that ran out of requests is named", () => {
-  const error = new AgentError("quota", SECRET);
-  error.model = "gemini-3.8-flash";
-  assert.match(explain(error), /for gemini-3\.8-flash \(quota\)/);
-  assert.equal(explain(error).includes(SECRET), false);
+test("a model that ran out or did not answer is named", () => {
+  for (const code of ["quota", "unavailable"] as const) {
+    const error = new AgentError(code, SECRET);
+    error.model = "gemini-3.8-flash";
+    assert.ok(explain(error).endsWith(` for gemini-3.8-flash (${code}).`));
+    assert.equal(explain(error).includes(SECRET), false);
+  }
+});
+
+test("each job goes to its own model, with its own settings", async (t) => {
+  const sent: { url: string; config: unknown }[] = [];
+  t.mock.method(
+    globalThis,
+    "fetch",
+    async (url: unknown, init: RequestInit) => {
+      const body = JSON.parse(init.body as string);
+      sent.push({ url: String(url), config: body.generationConfig });
+      return new Response(JSON.stringify({ candidates: [] }), {
+        headers: { "content-type": "application/json" },
+      });
+    },
+  );
+  const names = modelNames({ GEMINI_MODEL: "the-reader" });
+  const { reader, writer } = labModels("test-key-not-real", names, 1000);
+  for (const model of [reader, writer])
+    await model({
+      system: "",
+      messages: [{ role: "user", text: "Look." }],
+      tools: [],
+      signal: new AbortController().signal,
+    });
+  assert.match(sent[0].url, /models\/the-reader:generateContent$/);
+  assert.deepEqual(sent[0].config, {
+    temperature: 0.2,
+    maxOutputTokens: 4000,
+  });
+  assert.match(sent[1].url, /models\/gemini-3\.8-flash:generateContent$/);
+  assert.deepEqual(sent[1].config, {
+    maxOutputTokens: 16000,
+    thinkingConfig: { thinkingLevel: "MEDIUM" },
+  });
 });
 
 test("an error is explained by its code, never by what it holds", () => {
@@ -983,20 +1072,20 @@ async function play(
   ...lines: string[]
 ) {
   const printed: string[] = [];
+  const asked: string[] = [];
   let sent = 0;
   const done = playRound({
     snapshot: snapshot(),
-    reader: async (request) => answer(request, ++sent),
-    writer: async (request) => answer(request, ++sent),
+    ...pair((request) => answer(request, ++sent), asked),
     nextLine: typed(...lines),
     print: (text) => printed.push(text),
     signal: new AbortController().signal,
   });
-  return { done, printed };
+  return { done, printed, asked };
 }
 
 test("a round prints steps, questions, results, lines and the requests used", async () => {
-  const { done, printed } = await play(
+  const { done, printed, asked } = await play(
     (request) => {
       if (preparing(request)) return good(request);
       const answer = answerIn(request);
@@ -1032,6 +1121,12 @@ test("a round prints steps, questions, results, lines and the requests used", as
     /AI requests used: 4, 1 of them to the writer/,
   ])
     assert.match(text, part);
+  assert.deepEqual(asked, [
+    "reader submit_reading",
+    "writer submit_questions",
+    "reader submit_check",
+    "reader submit_check",
+  ]);
 });
 
 test("an answer over 5,000 characters is asked for again", async () => {

@@ -54,18 +54,19 @@ function failure(error: unknown, model: string) {
       "unavailable",
       "The AI service did not answer. Try again shortly.",
     );
-  if (error.status !== 429)
-    return new AgentError(
-      "unavailable",
-      `The AI service returned an error (${error.status}).`,
-    );
-  const quota = new AgentError(
-    "quota",
-    `The AI request limit for ${model} has been reached (429).`,
-  );
-  quota.model = model;
-  return quota;
+  return error.status === 429
+    ? new AgentError(
+        "quota",
+        `The AI request limit for ${model} has been reached (429).`,
+      )
+    : new AgentError(
+        "unavailable",
+        `The AI service returned an error (${error.status}).`,
+      );
 }
+
+const named = (error: AgentError, model: string) =>
+  Object.assign(error, { model });
 
 export function geminiAgent(
   key: string,
@@ -106,13 +107,16 @@ export function geminiAgent(
       response = await client.models.generateContent(request);
     } catch (error) {
       signal.throwIfAborted();
-      throw failure(error, model);
+      throw named(failure(error, model), model);
     }
     // The same request would be blocked every time, so the run ends here.
     if (response.promptFeedback?.blockReason)
-      throw new AgentError(
-        "invalid_output",
-        "Google's safety check refused this request.",
+      throw named(
+        new AgentError(
+          "invalid_output",
+          "Google's safety check refused this request.",
+        ),
+        model,
       );
     const content = response.candidates?.[0]?.content;
     const parts = content?.parts ?? [];

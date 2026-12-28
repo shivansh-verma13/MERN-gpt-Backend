@@ -379,23 +379,153 @@ test("code past 120,000 characters is left out, the earliest opened first", asyn
   );
 });
 
-test("an earlier small range still fits after one that is too big", async () => {
+// The lines of one big file, each too wide for many to fit.
+const WIDE = numbered(200, 900);
+const firstWide = WIDE.split("\n")[0];
+const lastWide = WIDE.split("\n")[199];
+const paths = (code: { path: string }[]) => code.map(({ path }) => path);
+const about = (path: string, quote: string, extra: object = {}) => ({
+  quotes: [{ path, quote }],
+  flow: [path],
+  ...extra,
+});
+
+test("a range too long on its own keeps the part from its start that fits", async () => {
   const repo = snapshot({
     files: [
-      file("huge.ts", numbered(200, 900)),
+      file("huge.ts", WIDE),
       file("src/notes.ts", `${SAVE}\nreturn { saved: true };`),
     ],
   });
+  const [one, two, three] = good(3);
   const { done, writer } = await prepared(
-    [reply(opened, read("huge.ts"), submitReading(lead("src/notes.ts")))],
-    undefined,
+    [reply(read("huge.ts"), opened, submitReading(lead("huge.ts")))],
+    [
+      reply(
+        questions(
+          ask("Cut off?", about("huge.ts", lastWide, { topic: "limits" })),
+          ask("Shown?", about("huge.ts", firstWide, { topic: "proxy" })),
+          one,
+          two,
+        ),
+      ),
+      reply(questions(three)),
+    ],
     repo,
   );
-  await done;
-  assert.deepEqual(
-    material(writer.requests[0]).code.map(({ path }: { path: string }) => path),
-    ["src/notes.ts"],
+  assert.deepEqual(texts(await done), ["Shown?", "Question 1?", "Question 2?"]);
+  const { code, leads } = material(writer.requests[0]);
+  assert.deepEqual(paths(code), ["huge.ts", "src/notes.ts"]);
+  const [huge] = code;
+  assert.equal(huge.from, 1);
+  assert.equal(huge.lines.length, huge.to);
+  assert.ok(huge.to > 100 && huge.to < 200);
+  assert.ok(JSON.stringify(code).length <= 120_000);
+  assert.ok(JSON.stringify(code).length > 118_000);
+  assert.deepEqual(leads, [lead("huge.ts")]);
+});
+
+test("nothing that can be shown fails without asking the writer", async () => {
+  // A name so long that not even one line beside it fits.
+  const path = "a".repeat(130_000);
+  const { done, round, order } = await prepared(
+    [reply(read(path), submitReading(lead(path)))],
+    undefined,
+    snapshot({ files: [file(path, SAVE)] }),
   );
+  await assert.rejects(done, (error) => {
+    assert.ok(invalid(error));
+    assert.ok((error as Error).cause instanceof Rejected);
+    return true;
+  });
+  assert.deepEqual(order, ["reader"]);
+  assert.equal(round.budget.used, 1);
+  assert.equal(round.spare.left, 1);
+});
+
+test("a quote from lines that were not opened is sent back", async () => {
+  const [one, two, three] = good(3);
+  const unseen = ask(
+    "Unseen?",
+    about("src/app.ts", LIMIT, { topic: "limits" }),
+  );
+  const { done, writer } = await prepared(
+    [
+      reply(
+        range("src/app.ts", 1, 1),
+        opened,
+        submitReading(lead("src/notes.ts")),
+      ),
+    ],
+    [reply(questions(one, two, unseen)), reply(questions(three))],
+  );
+  assert.equal((await done)[2].text, "Question 3?");
+  assert.match(
+    lastError(writer.requests[1]),
+    /Unseen\?.*rateLimit.*lines you were given/,
+  );
+});
+
+test("nothing rests on a range that the cap left out", async () => {
+  const big = numbered(100, 450);
+  const [line] = big.split("\n");
+  const repo = snapshot({
+    files: [
+      file("a.ts", big),
+      file("b.ts", big),
+      file("c.ts", big),
+      file("src/notes.ts", `${SAVE}\nreturn { saved: true };`),
+    ],
+  });
+  const [one, two, three] = good(3);
+  const { done, writer } = await prepared(
+    [
+      reply(
+        opened,
+        read("a.ts"),
+        read("b.ts"),
+        read("c.ts"),
+        submitReading(lead("a.ts"), lead("c.ts"), lead("c.ts", "a.ts")),
+      ),
+    ],
+    [
+      reply(
+        questions(
+          ask("Quoted?", about("a.ts", line, { topic: "limits" })),
+          ask(
+            "Passed?",
+            about("c.ts", line, { topic: "proxy", flow: ["c.ts", "a.ts"] }),
+          ),
+          one,
+          two,
+        ),
+      ),
+      reply(questions(three)),
+    ],
+    repo,
+  );
+  assert.equal((await done)[2].text, "Question 3?");
+  assert.deepEqual(material(writer.requests[0]).leads, [lead("c.ts")]);
+  const error = lastError(writer.requests[1]);
+  assert.match(error, /Quoted\?.*lines you were given/);
+  assert.match(error, /Passed\?.*not given: a\.ts/);
+});
+
+test("of two places with the same text, the one that was shown is used", async () => {
+  const repo = snapshot({
+    files: [file("twice.ts", `${SAVE}\none();\ntwo();\nthree();\n${SAVE}`)],
+  });
+  const only = ["storage", "errors", "testing"].map((topic, i) =>
+    ask(`Question ${i + 1}?`, about("twice.ts", SAVE, { topic })),
+  );
+  const { done } = await prepared(
+    [reply(range("twice.ts", 4, 5), submitReading(lead("twice.ts")))],
+    [reply(questions(...only))],
+    repo,
+  );
+  assert.deepEqual((await done)[0].basis, [
+    { path: "twice.ts", from: 5, to: 5, quote: SAVE },
+  ]);
 });
 
 test("leads that name unopened or unknown files are dropped", async () => {

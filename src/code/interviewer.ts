@@ -179,6 +179,7 @@ function readQuestion(
   round: Round,
   item: unknown,
   kept: CodeQuestion[],
+  shown: Ledger["opened"],
 ): CodeQuestion | string {
   const parsed = questionInput.safeParse(item);
   if (!parsed.success) return problem(parsed.error);
@@ -196,8 +197,20 @@ function readQuestion(
   if (LINE_NUMBER.test(text)) return "it must not name a line number";
   if (!given.length) return "it needs at least one quote";
   if (!facts.length) return "it needs at least one fact";
-  const { evidence, wrong } = find(round, given);
+  // Of several places with the same lines, one the writer was shown.
+  const { evidence, wrong } = find(
+    { ...round, ledger: { ...round.ledger, opened: shown } },
+    given,
+  );
   if (wrong.length) return `${wrong.join("; ")}: ${QUOTE_ERROR}`;
+  const unshown = evidence.filter(
+    ({ path, from, to }) =>
+      !shown.some(
+        (range) => range.path === path && from >= range.from && to <= range.to,
+      ),
+  );
+  if (unshown.length)
+    return `${unshown.map(({ path, quote }) => `${short(quote)} in ${short(path)}`).join("; ")}: quote only from the lines you were given`;
   const unknown = flow.filter((path) => !files.some((f) => f.path === path));
   if (unknown.length)
     return `flow names files that are not there: ${unknown.map(short).join(", ")}`;
@@ -205,7 +218,7 @@ function readQuestion(
   if (missing.length)
     return `flow must include every quoted file; add ${missing.map(({ path }) => path).join(", ")}`;
   const unopened = flow.filter(
-    (path) => !round.ledger.opened.some((range) => range.path === path),
+    (path) => !shown.some((range) => range.path === path),
   );
   if (unopened.length)
     return `flow names files whose lines you were not given: ${unopened.join(", ")}`;
@@ -289,6 +302,21 @@ export async function prepareQuestions(
     signal,
   });
 
+  // What the writer is shown is also all that its questions may rest on.
+  const code = openedCode(round.snapshot, round.ledger, MAX_CODE);
+  const shown = code.map(({ path, from, to }) => ({ path, from, to }));
+  if (!shown.length) {
+    const failed = new AgentError(
+      "invalid_output",
+      "None of the opened code could be passed on to write questions from.",
+    );
+    failed.cause = new Rejected(failed.message);
+    throw failed;
+  }
+  const followable = leads.filter(({ paths }) =>
+    paths.every((path) => shown.some((range) => range.path === path)),
+  );
+
   const kept: CodeQuestion[] = [];
   return runAgent({
     model: writer,
@@ -298,7 +326,7 @@ export async function prepareQuestions(
     system: WRITE_SYSTEM,
     prompt: labelled(
       "Write five questions about this repo. Below are its file list, the leads from a reading of it, and the lines that were opened.",
-      { repo, leads, code: openedCode(round.snapshot, round.ledger, MAX_CODE) },
+      { repo, leads: followable, code },
     ),
     tools: NO_TOOLS,
     submit: submitQuestions,
@@ -310,7 +338,7 @@ export async function prepareQuestions(
       );
       const dropped: string[] = [];
       for (const [index, item] of questions.entries()) {
-        const read = readQuestion(round, item, kept);
+        const read = readQuestion(round, item, kept, shown);
         if (typeof read !== "string") kept.push(read);
         else {
           const { text } = (item ?? {}) as { text?: unknown };

@@ -77,14 +77,36 @@ function merged(snapshot: Snapshot, ranges: Ledger["opened"]) {
 
 // The code behind the ledger, at most `max` characters as it is sent. What was
 // opened last is taken first, and a range that doesn't fit is left out whole.
+// One too long to ever fit is shortened from its end instead.
 export function openedCode(snapshot: Snapshot, ledger: Ledger, max: number) {
   const taken: Ledger["opened"] = [];
   let code: ReturnType<typeof merged> = [];
-  for (const range of [...ledger.opened].reverse()) {
+  const take = (range: Ledger["opened"][number]) => {
     const next = merged(snapshot, [...taken, range]);
-    if (JSON.stringify(next).length > max) continue;
+    if (JSON.stringify(next).length > max) return false;
     taken.push(range);
     code = next;
+    return true;
+  };
+  for (const range of [...ledger.opened].reverse()) {
+    if (JSON.stringify(merged(snapshot, [range])).length <= max) {
+      take(range);
+      continue;
+    }
+    // Halves its way to the longest start of the range that still fits.
+    const before = taken.length;
+    let low = range.from;
+    let high = range.to - 1;
+    let fits: number | undefined;
+    while (low <= high) {
+      const to = Math.floor((low + high) / 2);
+      if (take({ ...range, to })) {
+        taken.length = before;
+        fits = to;
+        low = to + 1;
+      } else high = to - 1;
+    }
+    if (fits !== undefined) take({ ...range, to: fits });
   }
   return code;
 }

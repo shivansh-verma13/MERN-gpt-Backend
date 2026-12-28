@@ -16,6 +16,7 @@
     "evaluate": "tsx scripts/evaluate.ts",
     "code-round": "tsx scripts/code-round.ts",
     "accuracy": "tsx scripts/accuracy.ts",
+    "rounds-accuracy": "tsx scripts/rounds-accuracy.ts",
     "migrate": "tsx scripts/migrate.ts",
     "prepare:web": "node scripts/build-web.mjs"
   },

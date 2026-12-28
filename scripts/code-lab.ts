@@ -51,7 +51,7 @@ const AGENT_ERRORS: Record<AgentError["code"], string> = {
 };
 
 // runAgent also ends with invalid_output when what reads a reply has a bug.
-const isExpected = ({ code, cause }: AgentError) =>
+export const isExpected = ({ code, cause }: AgentError) =>
   code !== "invalid_output" || cause === undefined || cause instanceof Rejected;
 
 // The name of an error's class is ours or the language's, unlike its message.
@@ -183,7 +183,7 @@ export function linesMatch(
   );
 }
 
-function findLines(snapshot: Snapshot, path: string, quote: string) {
+export function findLines(snapshot: Snapshot, path: string, quote: string) {
   const file = snapshot.files.find((each) => each.path === path);
   const height = quote.split("\n").length;
   const count = file?.text.split("\n").length ?? 0;
@@ -194,7 +194,7 @@ function findLines(snapshot: Snapshot, path: string, quote: string) {
   return null;
 }
 
-async function loadCase({ repo, sha }: Case, load: Load) {
+export async function loadCase({ repo, sha }: Case, load: Load) {
   const snapshot = await load(`https://github.com/${repo}/tree/${sha}`);
   if (snapshot.sha !== sha)
     throw new LabError(
@@ -976,7 +976,7 @@ export function scoreText({
 
 // A round at the command line.
 
-function showClaim({
+export function showClaim({
   text,
   result,
   evidence,

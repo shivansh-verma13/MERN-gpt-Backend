@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { z } from "zod";
 import { AgentError, type AgentModel } from "../src/code/agent.js";
+import { geminiAgent, WRITER } from "../src/code/gemini-agent.js";
 import {
   CHECK_REQUESTS,
   PREPARE_REQUESTS,
@@ -24,6 +25,8 @@ export const MARKS_FILE = "questions.txt";
 export const MAX_ANSWER = 5000;
 const QUESTIONS = 3;
 const WAIT = 5000;
+// The writer's free limit is 5 requests a minute.
+const WRITER_WAIT = 15_000;
 // Each kind of work may also use its round's one spare request.
 const MOST_REQUESTS = {
   prepare: PREPARE_REQUESTS + 1,
@@ -31,6 +34,7 @@ const MOST_REQUESTS = {
 };
 const MAX_RUN = 1000;
 
+type Models = { reader: AgentModel; writer: AgentModel };
 type Print = (text: string) => void;
 type Load = (address: string) => Promise<Snapshot>;
 type Clock = { now(): number; sleep(ms: number): Promise<unknown> };
@@ -59,8 +63,11 @@ export function explain(error: unknown): string {
   if (error instanceof LabError) return error.message;
   if (error instanceof AgentError && !isExpected(error))
     return ownFault(error.cause);
-  if (error instanceof AgentError)
-    return `${AGENT_ERRORS[error.code]} (${error.code}).`;
+  if (error instanceof AgentError) {
+    // The model's name is from our own settings.
+    const model = error.model ? ` for ${error.model}` : "";
+    return `${AGENT_ERRORS[error.code]}${model} (${error.code}).`;
+  }
   if (error instanceof RepoError)
     return `The repo could not be read (${error.code}). ${error.message}`;
   if (error instanceof DOMException && error.name === "TimeoutError")
@@ -91,6 +98,22 @@ function showLines({ path, from, to, quote }: Evidence) {
     .map((line, i) => `${String(from + i).padStart(6)} | ${line}`.trimEnd());
   return [`${path}, ${where}`, ...lines].join("\n");
 }
+
+// Which models a run uses, and the name its results are saved under.
+export function modelNames(env: Record<string, string | undefined>) {
+  const reader = env.GEMINI_MODEL ?? "gemini-3.5-flash-lite";
+  const writer = env.GEMINI_WRITER_MODEL || WRITER.model;
+  return { reader, writer, both: `${reader} + ${writer}` };
+}
+
+export const labModels = (
+  key: string,
+  names: ReturnType<typeof modelNames>,
+  timeout: number,
+): Models => ({
+  reader: geminiAgent(key, names.reader, timeout),
+  writer: geminiAgent(key, names.writer, WRITER.timeout, WRITER.settings),
+});
 
 // The prepared cases.
 
@@ -263,25 +286,28 @@ export function fingerprint(
 // Counts every request before it is sent. `failure` remembers why requests can't
 // go on, as checkAnswer hides that when it still has a first check to give.
 // `refused` says that the model itself ended the work, which only a safety check does.
-export function limitModel(model: AgentModel, max: number, clock: Clock) {
+export function limitModel(models: Models, max: number, clock: Clock) {
   let last: number | undefined;
-  const limited = {
-    used: 0,
-    failure: undefined as { error: unknown } | undefined,
-    refused: false,
-    model: (async (request) => {
+  let lastWritten: number | undefined;
+  const limit =
+    (model: AgentModel, writing: boolean): AgentModel =>
+    async (request) => {
       try {
         if (limited.used >= max)
           throw new AgentError("budget", "This run's limit has been reached.");
         limited.used += 1;
-        if (last !== undefined) {
-          const wait = last + WAIT - clock.now();
-          if (wait > 0) await clock.sleep(wait);
-        }
+        if (writing) limited.written += 1;
+        const ready = Math.max(
+          last === undefined ? 0 : last + WAIT,
+          writing && lastWritten !== undefined ? lastWritten + WRITER_WAIT : 0,
+        );
+        const wait = ready - clock.now();
+        if (wait > 0) await clock.sleep(wait);
         try {
           return await model(request);
         } finally {
           last = clock.now();
+          if (writing) lastWritten = last;
         }
       } catch (error) {
         if (error instanceof AgentError && error.code === "invalid_output")
@@ -289,7 +315,14 @@ export function limitModel(model: AgentModel, max: number, clock: Clock) {
         else limited.failure = { error };
         throw error;
       }
-    }) as AgentModel,
+    };
+  const limited = {
+    used: 0,
+    written: 0,
+    failure: undefined as { error: unknown } | undefined,
+    refused: false,
+    reader: limit(models.reader, false),
+    writer: limit(models.writer, true),
   };
   return limited;
 }
@@ -634,13 +667,13 @@ async function runUnit(
   let failed: Unit["failed"] = null;
   try {
     if (ref.kind === "prepare")
-      questions = await prepareQuestions(round, limited.model, signal);
+      questions = await prepareQuestions(round, limited, signal);
     else
       checked = await checkAnswer(
         round,
         caseQuestion(snapshot, ref),
         ref.from.questions[ref.question][ref.expected],
-        limited.model,
+        limited.reader,
         signal,
       );
   } catch (error) {
@@ -690,16 +723,16 @@ async function runUnit(
 export async function runAccuracy({
   cases,
   dir,
-  model,
+  reader,
+  writer,
   modelName,
   maxRequests,
   load,
   clock,
   print,
-}: {
+}: Models & {
   cases: Case[];
   dir: string;
-  model: AgentModel;
   modelName: string;
   maxRequests: number;
   load: Load;
@@ -709,7 +742,7 @@ export async function runAccuracy({
   await mkdir(dir, { recursive: true });
   const units = await readResults(dir, cases, modelName);
   const all = listUnits(cases);
-  const limited = limitModel(model, maxRequests, clock);
+  const limited = limitModel({ reader, writer }, maxRequests, clock);
   const snapshots = new Map<Case, Snapshot>();
 
   const tooBig = new Set<UnitRef["kind"]>();
@@ -752,7 +785,9 @@ export async function runAccuracy({
     least > maxRequests
       ? `What is left needs --max-requests ${least} or more.`
       : "Run the same command again to carry on from here.";
-  print(`AI requests used: ${limited.used} of at most ${maxRequests}`);
+  print(
+    `AI requests used: ${limited.used} of at most ${maxRequests}, ${limited.written} of them to the writer, which has a free limit of 20 a day and 5 a minute`,
+  );
   print(
     finished
       ? `All ${all.length} pieces of work are done.`
@@ -959,20 +994,30 @@ async function readTyped(nextLine: NextLine, print: Print) {
 
 export async function playRound({
   snapshot,
-  model,
+  reader,
+  writer,
   nextLine,
   print,
   signal,
-}: {
+}: Models & {
   snapshot: Snapshot;
-  model: AgentModel;
   nextLine: NextLine;
   print: Print;
   signal: AbortSignal;
 }) {
   const round = startRound(snapshot);
+  let written = 0;
+  const counted: AgentModel = (request) => {
+    written += 1;
+    return writer(request);
+  };
   try {
-    const questions = await prepareQuestions(round, model, signal, print);
+    const questions = await prepareQuestions(
+      round,
+      { reader, writer: counted },
+      signal,
+      print,
+    );
     for (const [index, question] of questions.entries()) {
       print(`\nQuestion ${index + 1} of ${questions.length}: ${question.text}`);
       print("Type your answer, then an empty line. An empty answer skips it.");
@@ -983,7 +1028,7 @@ export async function playRound({
       }
       let checked;
       try {
-        checked = await checkAnswer(round, question, answer, model, signal);
+        checked = await checkAnswer(round, question, answer, reader, signal);
       } catch (error) {
         if (!(error instanceof AgentError && error.code === "invalid_output"))
           throw error;
@@ -1001,6 +1046,8 @@ export async function playRound({
         );
     }
   } finally {
-    print(`\nAI requests used: ${round.budget.used}`);
+    print(
+      `\nAI requests used: ${round.budget.used}, ${written} of them to the writer, which has a free limit of 20 a day and 5 a minute`,
+    );
   }
 }

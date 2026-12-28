@@ -47,6 +47,48 @@ function cut(line: string, width: number, at = 0, length = 0) {
   return { text: line.slice(start, start + width), cut: true };
 }
 
+// Lines from `from` to `to` as the interviewer is shown them.
+const numbered = (all: string[], from: number, to: number) =>
+  all.slice(from - 1, to).map((line, index) => ({
+    line: from + index,
+    ...cut(line, MAX_READ_WIDTH),
+  }));
+
+// Every opened line once, file by file, with ranges that touch joined up.
+function merged(snapshot: Snapshot, ranges: Ledger["opened"]) {
+  return snapshot.files.flatMap(({ path, text }) => {
+    const joined: { from: number; to: number }[] = [];
+    for (const { from, to } of ranges
+      .filter((range) => range.path === path)
+      .sort((a, b) => a.from - b.from)) {
+      const last = joined.at(-1);
+      if (last && from <= last.to + 1) last.to = Math.max(last.to, to);
+      else joined.push({ from, to });
+    }
+    const all = splitLines(text);
+    return joined.map(({ from, to }) => ({
+      path,
+      from,
+      to,
+      lines: numbered(all, from, to),
+    }));
+  });
+}
+
+// The code behind the ledger, at most `max` characters as it is sent. What was
+// opened last is taken first, and a range that doesn't fit is left out whole.
+export function openedCode(snapshot: Snapshot, ledger: Ledger, max: number) {
+  const taken: Ledger["opened"] = [];
+  let code: ReturnType<typeof merged> = [];
+  for (const range of [...ledger.opened].reverse()) {
+    const next = merged(snapshot, [...taken, range]);
+    if (JSON.stringify(next).length > max) continue;
+    taken.push(range);
+    code = next;
+  }
+  return code;
+}
+
 type Result = { output: unknown; step: string };
 
 const failed = (error: string, step: string): Result => ({
@@ -125,12 +167,11 @@ export function createTools(snapshot: Snapshot, ledger: Ledger) {
           '"to" must not be smaller than "from".',
           `Asked for lines of ${name} in the wrong order`,
         );
-      const lines = all
-        .slice(from - 1, Math.min(to, from + MAX_READ_LINES - 1))
-        .map((line, index) => ({
-          line: from + index,
-          ...cut(line, MAX_READ_WIDTH),
-        }));
+      const lines = numbered(
+        all,
+        from,
+        Math.min(to, from + MAX_READ_LINES - 1),
+      );
       const totalLines = all.length;
       if (!lines.length)
         return {

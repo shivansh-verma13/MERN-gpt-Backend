@@ -19,6 +19,7 @@ import {
   limitModel,
   linesMatch,
   listUnits,
+  modelNames,
   MARKS_FILE,
   playRound,
   printable,
@@ -77,8 +78,11 @@ const reply = (...calls: Reply["calls"]): Reply => ({
   raw: { role: "model" },
   tokens: 1,
 });
+const offers = (request: Request, tool: string) =>
+  request.tools.some(({ name }) => name === tool);
+const reading = (request: Request) => offers(request, "submit_reading");
 const preparing = (request: Request) =>
-  request.tools.some(({ name }) => name === "submit_questions");
+  reading(request) || offers(request, "submit_questions");
 const answerIn = (request: Request): string => {
   const [first] = request.messages;
   assert.equal(first.role, "user");
@@ -113,13 +117,19 @@ const verdict = (text: string, result: string, quote = LIMIT) => ({
     stronger: null,
   },
 });
-// Gets everything right with one request for each unit.
+const readingReply = reply(
+  { name: "read_file", args: { path: "src/app.ts" } },
+  {
+    name: "submit_reading",
+    args: {
+      leads: [{ behaviour: "Everyone is slowed.", paths: ["src/app.ts"] }],
+    },
+  },
+);
+// Gets everything right: two requests to prepare, one to check an answer.
 const good = (request: Request): Reply => {
-  if (preparing(request))
-    return reply(
-      { name: "read_file", args: { path: "src/app.ts" } },
-      questionsCall,
-    );
+  if (reading(request)) return readingReply;
+  if (preparing(request)) return reply(questionsCall);
   const answer = answerIn(request);
   return reply(
     verdict(
@@ -160,7 +170,8 @@ async function run(
   const finished = await runAccuracy({
     cases,
     dir,
-    model: async (request) => answer(request, ++sent),
+    reader: async (request) => answer(request, ++sent),
+    writer: async (request) => answer(request, ++sent),
     modelName: "fake",
     maxRequests,
     load: loading,
@@ -316,38 +327,79 @@ test("a new model, cases file or piece of checking code starts a new run", () =>
 test("requests are counted before they are sent, five seconds apart", async () => {
   const time = clock();
   let sent = 0;
-  const limited = limitModel(
-    async () => {
-      assert.equal(limited.used, ++sent);
-      if (sent === 2) throw new AgentError("invalid_output", "Refused.");
-      return useless;
-    },
-    3,
-    time,
-  );
+  const model: AgentModel = async () => {
+    assert.equal(limited.used, ++sent);
+    if (sent === 2) throw new AgentError("invalid_output", "Refused.");
+    return useless;
+  };
+  const limited = limitModel({ reader: model, writer: model }, 3, time);
   const request = {
     system: "",
     messages: [],
     tools: [],
     signal: new AbortController().signal,
   };
-  await limited.model(request);
-  await assert.rejects(limited.model(request));
+  await limited.reader(request);
+  await assert.rejects(limited.writer(request));
   assert.equal(limited.failure, undefined);
-  await limited.model(request);
+  await limited.reader(request);
   await assert.rejects(
-    limited.model(request),
+    limited.writer(request),
     (error) => error instanceof AgentError && error.code === "budget",
   );
   assert.ok(limited.failure);
   assert.equal(sent, 3);
+  assert.equal(limited.written, 1);
   assert.deepEqual(time.waits, [5000, 5000]);
+});
+
+test("two requests to the writer are fifteen seconds apart", async () => {
+  const time = clock();
+  const model: AgentModel = async () => useless;
+  const limited = limitModel({ reader: model, writer: model }, 9, time);
+  const request = {
+    system: "",
+    messages: [],
+    tools: [],
+    signal: new AbortController().signal,
+  };
+  for (const each of [limited.writer, limited.writer, limited.reader])
+    await each(request);
+  assert.deepEqual(time.waits, [15000, 5000]);
+  // Five seconds have gone since the writer was last asked, so ten are left.
+  await limited.writer(request);
+  assert.deepEqual(time.waits, [15000, 5000, 10000]);
+  assert.equal(limited.used, 4);
+  assert.equal(limited.written, 3);
+});
+
+test("the run is named after both models, so a new writer starts a new one", () => {
+  const usual = modelNames({});
+  assert.deepEqual(usual, {
+    reader: "gemini-3.5-flash-lite",
+    writer: "gemini-3.8-flash",
+    both: "gemini-3.5-flash-lite + gemini-3.8-flash",
+  });
+  const other = modelNames({ GEMINI_WRITER_MODEL: "another" });
+  assert.equal(other.reader, usual.reader);
+  assert.equal(other.both, "gemini-3.5-flash-lite + another");
+  assert.equal(modelNames({ GEMINI_MODEL: "r" }).both, "r + gemini-3.8-flash");
+  assert.notEqual(
+    fingerprint(usual.both, "cases", []),
+    fingerprint(other.both, "cases", []),
+  );
 });
 
 for (const max of [3, 5, 6, 8, 9, 12, 17, 40])
   test(`a run of at most ${max} requests never sends more, even when each unit needs its spare`, async (t) => {
     const dir = await folder(t);
-    const { sent } = await run(dir, () => useless, max);
+    // Preparing uses all it may: four to read, then the writer and the spare.
+    const { sent } = await run(
+      dir,
+      (request) =>
+        reading(request) && request.mustCall ? readingReply : useless,
+      max,
+    );
     assert.ok(sent <= max, `sent ${sent}`);
     const saved = [...(await readResults(dir, cases, "fake")).values()];
     // Nothing is started that can't be finished, so no request is lost.
@@ -366,9 +418,13 @@ for (const max of [3, 5, 6, 8, 9, 12, 17, 40])
 test("a full run saves 25 units, and the next one asks nothing", async (t) => {
   const dir = await folder(t);
   const first = await run(dir, good);
-  assert.equal(first.sent, 25);
+  assert.equal(first.sent, 30);
   assert.equal(first.finished, true);
-  assert.match(first.printed, /AI requests used: 25/);
+  assert.match(first.printed, /AI requests used: 30 of at most 1000/);
+  assert.match(
+    first.printed,
+    /\b5 of them to the writer.*20 a day.*5 a minute/,
+  );
   const again = await run(dir, good);
   assert.equal(again.sent, 0);
   assert.equal(again.finished, true);
@@ -402,8 +458,8 @@ test("a capped run is carried on by the next one without repeating work", async 
     sent += result.sent;
   }
   assert.ok(runs > 2);
-  assert.equal(sent, 25);
-  assert.equal(seen.length, 25);
+  assert.equal(sent, 30);
+  assert.equal(seen.length, 30);
 });
 
 const SECRET = "SECRET-KEY-VALUE";
@@ -422,18 +478,18 @@ for (const code of ["quota", "unavailable", "budget"] as const)
     assert.match(stopped.printed, new RegExp(`\\(${code}\\)`));
     assert.match(stopped.printed, /same command/i);
     assert.equal(stopped.printed.includes(SECRET), false);
-    assert.equal((await readResults(dir, cases, "fake")).size, 7);
+    assert.equal((await readResults(dir, cases, "fake")).size, 3);
     const rest = await run(dir, good);
-    assert.equal(rest.sent, 18);
+    assert.equal(rest.sent, 24);
     assert.equal(rest.finished, true);
   });
 
 test("a check cut off by the quota is not saved as a result", async (t) => {
   const dir = await folder(t);
   await run(dir, (request, sent) => {
-    if (sent <= 5) return good(request);
+    if (sent <= 10) return good(request);
     // checkAnswer keeps the first check when the correction can't be asked for.
-    if (sent === 6) return reply(verdict(answerIn(request), "supported", "x"));
+    if (sent === 11) return reply(verdict(answerIn(request), "supported", "x"));
     throw new AgentError("quota", "Used up.");
   });
   assert.equal((await readResults(dir, cases, "fake")).size, 5);
@@ -444,7 +500,7 @@ test("an unusable reply is a finished, failed unit", async (t) => {
   const first = await run(dir, (request) =>
     preparing(request) ? good(request) : useless,
   );
-  assert.equal(first.sent, 5 + 20 * 3);
+  assert.equal(first.sent, 5 * 2 + 20 * 3);
   assert.equal(first.finished, true);
   assert.equal((await run(dir, good)).sent, 0);
   const saved = await readResults(dir, cases, "fake");
@@ -461,14 +517,12 @@ test("the questions that were kept are saved, and only the missing one is lost",
     ...questionsCall,
     args: { questions: questions.slice(0, 2) },
   };
-  let first = true;
-  await run(dir, (request, sent) => {
-    if (sent > 6 || !preparing(request)) return good(request);
-    const opening = { name: "read_file", args: { path: "src/app.ts" } };
-    const calls = first ? [opening, short] : [short];
-    first = false;
-    return reply(...calls);
-  });
+  // The first repo's writer, and then its one more try.
+  await run(dir, (request, sent) =>
+    sent > 3 || reading(request) || !preparing(request)
+      ? good(request)
+      : reply(short),
+  );
   const units = await readResults(dir, cases, "fake");
   const unit = units.get("prepare-one")!;
   assert.ok(unit.kind === "prepare");
@@ -660,6 +714,13 @@ test("saved results that could not have come from the run are refused", async (t
   ])
     await refused("prepare-one", /q1 to q3/, change);
   assert.equal((await readResults(dir, cases, "fake")).size, 25);
+});
+
+test("a model that ran out of requests is named", () => {
+  const error = new AgentError("quota", SECRET);
+  error.model = "gemini-3.8-flash";
+  assert.match(explain(error), /for gemini-3\.8-flash \(quota\)/);
+  assert.equal(explain(error).includes(SECRET), false);
 });
 
 test("an error is explained by its code, never by what it holds", () => {
@@ -925,7 +986,8 @@ async function play(
   let sent = 0;
   const done = playRound({
     snapshot: snapshot(),
-    model: async (request) => answer(request, ++sent),
+    reader: async (request) => answer(request, ++sent),
+    writer: async (request) => answer(request, ++sent),
     nextLine: typed(...lines),
     print: (text) => printed.push(text),
     signal: new AbortController().signal,
@@ -967,7 +1029,7 @@ test("a round prints steps, questions, results, lines and the requests used", as
     /2 \| const signIn/,
     /Skipped/,
     /Say it is shared\./,
-    /AI requests used: 3/,
+    /AI requests used: 4, 1 of them to the writer/,
   ])
     assert.match(text, part);
 });
@@ -995,12 +1057,12 @@ test("a round that stops still says how many requests it used", async () => {
     throw new AgentError("quota", "Used up.");
   }, "Mine.");
   await assert.rejects(done, AgentError);
-  assert.match(printed.at(-1)!, /AI requests used: 2/);
+  assert.match(printed.at(-1)!, /AI requests used: 3, 1 of them/);
 });
 
 test("one answer that can't be checked doesn't end the round", async () => {
   const { done, printed } = await play(
-    (request, sent) => (sent < 5 && sent > 1 ? useless : good(request)),
+    (request, sent) => (sent < 6 && sent > 2 ? useless : good(request)),
     "One.",
     "",
     "Everyone shares it.",

@@ -19,6 +19,8 @@ export type AgentModel = (request: {
 }) => Promise<{ calls: ToolCall[]; raw: unknown; tokens: number }>;
 
 export class AgentError extends Error {
+  // Set when a model has run out of requests, to say which one.
+  model?: string;
   constructor(
     public code: "budget" | "quota" | "unavailable" | "invalid_output",
     message: string,

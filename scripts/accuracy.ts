@@ -3,14 +3,15 @@ import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { geminiAgent } from "../src/code/gemini-agent.js";
 import { fetchSnapshot } from "../src/code/github.js";
 import {
   checkCases,
   explain,
   fingerprint,
   LabError,
+  labModels,
   loadMarks,
+  modelNames,
   printable,
   readCases,
   readCommand,
@@ -34,7 +35,7 @@ async function main(): Promise<boolean> {
   const cases = readCases(casesText);
   if (command.mode === "check-cases") return checkCases(cases, load, print);
 
-  const modelName = process.env.GEMINI_MODEL ?? "gemini-3.5-flash-lite";
+  const names = modelNames(process.env);
   const source = join(root, "src/code");
   const code = await Promise.all(
     (await readdir(source)).map(async (path) => ({
@@ -42,12 +43,12 @@ async function main(): Promise<boolean> {
       text: await readFile(join(source, path), "utf8"),
     })),
   );
-  const run = fingerprint(modelName, casesText, code);
+  const run = fingerprint(names.both, casesText, code);
   const dir = join(root, "evals/results", run);
-  print(`Run ${run} with ${modelName}`);
+  print(`Run ${run} with ${names.both}`);
 
   if (command.mode === "score") {
-    const units = await readResults(dir, cases, modelName);
+    const units = await readResults(dir, cases, names.both);
     const scored = score(cases, units, await loadMarks(dir, units));
     print(scoreText(scored));
     return scored.status === "PASS";
@@ -62,8 +63,8 @@ async function main(): Promise<boolean> {
   return runAccuracy({
     cases,
     dir,
-    model: geminiAgent(key, modelName, timeout),
-    modelName,
+    ...labModels(key, names, timeout),
+    modelName: names.both,
     maxRequests: command.maxRequests,
     load,
     clock: { now: Date.now, sleep },

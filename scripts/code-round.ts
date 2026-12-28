@@ -1,8 +1,14 @@
 import "dotenv/config";
 import { createInterface } from "node:readline";
-import { geminiAgent } from "../src/code/gemini-agent.js";
 import { fetchSnapshot } from "../src/code/github.js";
-import { explain, LabError, playRound, printable } from "./code-lab.js";
+import {
+  explain,
+  LabError,
+  labModels,
+  modelNames,
+  playRound,
+  printable,
+} from "./code-lab.js";
 
 const print = (text: string) => console.log(printable(text));
 
@@ -28,11 +34,7 @@ async function main() {
   try {
     await playRound({
       snapshot,
-      model: geminiAgent(
-        key,
-        process.env.GEMINI_MODEL ?? "gemini-3.5-flash-lite",
-        timeout,
-      ),
+      ...labModels(key, modelNames(process.env), timeout),
       nextLine: async () => {
         const { done, value } = await lines.next();
         return done ? null : value;

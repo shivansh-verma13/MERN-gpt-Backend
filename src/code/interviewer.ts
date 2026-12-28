@@ -5,17 +5,23 @@ import {
   CHECK_REQUESTS,
   CHECK_SYSTEM,
   checkInput,
+  leadInput,
   MAX_CLAIMS,
-  PREPARE_REQUESTS,
+  MAX_CODE,
+  MAX_LEADS,
   PREPARE_SYSTEM,
   questionInput,
   QUOTE_ERROR,
+  READ_REQUESTS,
   submitCheck,
   submitQuestions,
+  submitReading,
   type Topic,
   WHOLE_SENTENCE,
+  WRITE_REQUESTS,
+  WRITE_SYSTEM,
 } from "./interviewer-prompts.js";
-import { createTools, matcher, type Ledger } from "./tools.js";
+import { createTools, matcher, openedCode, type Ledger } from "./tools.js";
 import type { Evidence, Snapshot } from "./types.js";
 
 export type { Topic };
@@ -202,7 +208,7 @@ function readQuestion(
     (path) => !round.ledger.opened.some((range) => range.path === path),
   );
   if (unopened.length)
-    return `flow names files you have not opened with read_file: ${unopened.join(", ")}`;
+    return `flow names files whose lines you were not given: ${unopened.join(", ")}`;
   const asked = tidy(text, evidence).trim();
   const lines = JSON.stringify(evidence);
   if (
@@ -223,9 +229,38 @@ function readQuestion(
   };
 }
 
-export function prepareQuestions(
+// The leads the writer can follow: those that rest on opened files alone.
+function readLeads(round: Round, args: unknown) {
+  const { leads } = parse(z.object({ leads: z.array(z.unknown()) }), args);
+  const opened = new Set(round.ledger.opened.map(({ path }) => path));
+  const usable = leads.flatMap((item) => {
+    const { data } = leadInput.safeParse(item);
+    const behaviour = data?.behaviour.trim();
+    return behaviour &&
+      data?.paths.length &&
+      data.paths.every((path) => opened.has(path))
+      ? [{ behaviour, paths: data.paths }]
+      : [];
+  });
+  if (!usable.length)
+    throw new Rejected(
+      "No lead could be used. Each needs a sentence on its behaviour, and paths that name only files you have opened with read_file.",
+    );
+  return usable.slice(0, MAX_LEADS);
+}
+
+// The writer works from what it is given, and opens nothing itself.
+const NO_TOOLS: ReturnType<typeof createTools> = {
+  definitions: [],
+  run: () => ({
+    output: { error: `Only ${submitQuestions.name} can be used.` },
+    step: "Tried to open more while writing",
+  }),
+};
+
+export async function prepareQuestions(
   round: Round,
-  model: AgentModel,
+  { reader, writer }: { reader: AgentModel; writer: AgentModel },
   signal: AbortSignal,
   onStep?: (step: string) => void,
 ): Promise<CodeQuestion[]> {
@@ -236,18 +271,36 @@ export function prepareQuestions(
   );
   onStep?.("Listed the files and searched for what handles requests first");
 
-  const kept: CodeQuestion[] = [];
-  return runAgent({
-    model,
+  const leads = await runAgent({
+    model: reader,
     budget: round.budget,
-    maxRequests: PREPARE_REQUESTS,
-    spare: round.spare,
+    maxRequests: READ_REQUESTS,
+    // The round's one more try is kept for the writing.
+    spare: { left: 0 },
     system: PREPARE_SYSTEM,
     prompt: labelled(
-      "Prepare five questions about this repo. Below is material from the repo: its file list and the results of our first searches.",
+      "Read this repo so that questions can be written about it. Below is material from the repo: its file list and the results of our first searches.",
       { repo, searches },
     ),
     tools,
+    submit: submitReading,
+    accept: (args) => readLeads(round, args),
+    onStep,
+    signal,
+  });
+
+  const kept: CodeQuestion[] = [];
+  return runAgent({
+    model: writer,
+    budget: round.budget,
+    maxRequests: WRITE_REQUESTS,
+    spare: round.spare,
+    system: WRITE_SYSTEM,
+    prompt: labelled(
+      "Write five questions about this repo. Below are its file list, the leads from a reading of it, and the lines that were opened.",
+      { repo, leads, code: openedCode(round.snapshot, round.ledger, MAX_CODE) },
+    ),
+    tools: NO_TOOLS,
     submit: submitQuestions,
     accept(args) {
       const { questions } = parse(

@@ -7,7 +7,7 @@ import {
   type AgentModel,
   type Message,
 } from "../src/code/agent.js";
-import { geminiAgent } from "../src/code/gemini-agent.js";
+import { geminiAgent, WRITER } from "../src/code/gemini-agent.js";
 import {
   createTools,
   type Ledger,
@@ -545,6 +545,87 @@ test("sends the tools and sends back Gemini's content and results", async (t) =>
   assert.deepEqual(Object.keys(missing.response as object), ["error"]);
 });
 
+// Everything that goes to Google, so that nothing changes unnoticed.
+async function sentFor(t: TestContext, ...writer: unknown[]) {
+  let url = "";
+  let waits: string | null = null;
+  let body: unknown;
+  t.mock.method(globalThis, "fetch", async (to: unknown, init: RequestInit) => {
+    url = String(to);
+    waits = new Headers(init.headers).get("x-server-timeout");
+    body = JSON.parse(init.body as string);
+    return json({ candidates: [] });
+  });
+  const [model = "test-model", timeout = 1000, settings] = writer;
+  await geminiAgent(
+    KEY,
+    model as string,
+    timeout as number,
+    settings as Parameters<typeof geminiAgent>[3],
+  )({
+    system: "You interview.",
+    messages: [{ role: "user", text: "Look." }],
+    tools: [submit],
+    mustCall: submit.name,
+    signal: new AbortController().signal,
+  });
+  return { url, waits, body };
+}
+
+const submitted: Record<string, unknown> = { ...submit.schema };
+delete submitted.$schema;
+const requestWith = (generationConfig: object) => ({
+  contents: [{ role: "user", parts: [{ text: "Look." }] }],
+  systemInstruction: { role: "user", parts: [{ text: "You interview." }] },
+  tools: [
+    {
+      functionDeclarations: [
+        {
+          name: submit.name,
+          description: submit.description,
+          parametersJsonSchema: submitted,
+        },
+      ],
+    },
+  ],
+  toolConfig: {
+    functionCallingConfig: {
+      mode: "ANY",
+      allowedFunctionNames: [submit.name],
+    },
+  },
+  generationConfig,
+});
+
+test("without settings the request is exactly as before", async (t) => {
+  const { url, body } = await sentFor(t);
+  assert.match(url, /models\/test-model:generateContent$/);
+  assert.deepEqual(
+    body,
+    requestWith({ temperature: 0.2, maxOutputTokens: 4000 }),
+  );
+});
+
+test("the writer thinks, has room for it and sends no sampling settings", async (t) => {
+  assert.equal(WRITER.model, "gemini-3.8-flash");
+  assert.equal(WRITER.timeout, 90_000);
+  const { url, waits, body } = await sentFor(
+    t,
+    WRITER.model,
+    WRITER.timeout,
+    WRITER.settings,
+  );
+  assert.match(url, /models\/gemini-3\.8-flash:generateContent$/);
+  assert.equal(waits, "90");
+  assert.deepEqual(
+    body,
+    requestWith({
+      maxOutputTokens: 16000,
+      thinkingConfig: { thinkingLevel: "MEDIUM" },
+    }),
+  );
+});
+
 test("an empty reply has no content to send back", async (t) => {
   const replies = [
     { candidates: [{ content: { role: "model" }, finishReason: "STOP" }] },
@@ -584,7 +665,15 @@ const refusal = (status: number) => () =>
   json({ error: { code: status, message: "SECRET REPLY" } }, status);
 
 test("a 429 is quota and is not retried", async (t) => {
-  assert.match(await failure(t, refusal(429), "quota"), /429/);
+  assert.match(await failure(t, refusal(429), "quota"), /for test-model .*429/);
+});
+
+test("a 429 carries the name of the model that ran out", async (t) => {
+  network(t, refusal(429));
+  await assert.rejects(
+    ask(),
+    (error) => error instanceof AgentError && error.model === "test-model",
+  );
 });
 
 test("a server error is unavailable and is not retried", async (t) => {

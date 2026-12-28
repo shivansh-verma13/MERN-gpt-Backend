@@ -1608,6 +1608,7 @@ test("a positive claim worded with a negative needs lines", async () => {
     "It uses zero-knowledge encryption.",
     "The server runs on Node.",
     "It saves notes.",
+    "It adds a skip link.",
   ];
   assert.deepEqual(
     await statuses(texts),
@@ -1672,6 +1673,73 @@ test("of the same supported claim twice, the copy with lines is kept", async () 
     assert.equal(checked.claims[0].result, "supported");
     assert.equal(checked.claims[0].evidence.length, 1);
   }
+});
+
+test("a claim sent with and without lines keeps the lines", async () => {
+  const text = "Built end-to-end encrypted chat for on-call engineers.";
+  const lined = claim({ text });
+  const bare = claim({ text, quotes: [] });
+  for (const order of [
+    [bare, lined],
+    [lined, bare],
+  ]) {
+    const { checked } = await check([reply(verdict(order))], { answer: text });
+    assert.deepEqual(
+      checked.claims.map((c) => [c.result, c.evidence.length]),
+      [["supported", 1]],
+    );
+  }
+  for (const other of [
+    claim({ text, result: "contradicted", quotes: [real] }),
+    claim({ text, result: "unsettled", quotes: [] }),
+  ])
+    for (const order of [
+      [lined, other],
+      [other, lined],
+      [bare, lined, other],
+    ]) {
+      const { checked } = await check([reply(verdict(order))], {
+        answer: text,
+      });
+      assert.deepEqual(
+        checked.claims.map((c) => c.result),
+        ["unsettled"],
+      );
+    }
+});
+
+test("only a document can't show that a claim is wrong", async () => {
+  const line = "cors==5.0.0 and nothing else";
+  const results: [string, string][] = [];
+  const paths = [
+    "README",
+    "docs/a.adoc",
+    "a/License",
+    "requirements-dev.txt",
+    "CMakeLists.txt",
+    "src/readme.ts",
+  ];
+  for (const path of paths) {
+    const { checked } = await check(
+      [
+        reply(
+          verdict([
+            claim({ result: "contradicted", quotes: [{ path, quote: line }] }),
+          ]),
+        ),
+      ],
+      { repo: snapshot({ files: [{ path, text: `${line}\n` }] }) },
+    );
+    results.push([path, checked.claims[0].result]);
+  }
+  assert.deepEqual(results, [
+    ["README", "unsettled"],
+    ["docs/a.adoc", "unsettled"],
+    ["a/License", "unsettled"],
+    ["requirements-dev.txt", "contradicted"],
+    ["CMakeLists.txt", "contradicted"],
+    ["src/readme.ts", "contradicted"],
+  ]);
 });
 
 test("a stronger answer needs every quote to be real", async () => {

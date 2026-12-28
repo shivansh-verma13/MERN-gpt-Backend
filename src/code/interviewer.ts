@@ -495,13 +495,16 @@ const SAYS_MISSING = new RegExp(
 // Any statement in the negative. Only such a claim can be backed up by searches
 // that found nothing: they show nothing about what the code does do.
 const NEGATIVE_STATEMENT =
-  /\b(?:no(?!-(?!one\b))|not|never|none|nothing|nobody|nowhere|without|neither|nor|cannot|missing|lack(?:s|ed|ing)?|absent|dont|doesnt|didnt|isnt|arent|wasnt|werent|cant|wont|hasnt|havent|couldnt|shouldnt|wouldnt|zero(?!-)|skips?|fails? to|unlimited|unencrypted|unauthenticated)\b|n['\u2019]t\b/i;
+  /\b(?:no(?!-(?!one\b))|not|never|none|nothing|nobody|nowhere|without|neither|nor|cannot|missing|lack(?:s|ed|ing)?|absent|dont|doesnt|didnt|isnt|arent|wasnt|werent|cant|wont|hasnt|havent|couldnt|shouldnt|wouldnt|zero(?!-)|skips|skip the|fails? to|unlimited|unencrypted|unauthenticated)\b|n['\u2019]t\b/i;
 // Words that hold a negative and still say that something is there.
 const STILL_POSITIVE =
   /\b(?:not only|not just|nothing but|no longer|no doubt|(?:do not|don['\u2019]?t) doubt)\b/g;
 const saysNot = (claim: string) =>
   NEGATIVE_STATEMENT.test(keyOf(claim).replace(STILL_POSITIVE, " "));
-export const DOCUMENT = /\.(?:mdx?|txt|rst)$/i;
+// Files that say and do not do, with or without an ending. "requirements.txt" and
+// "CMakeLists.txt" are not among them, as a build really uses them.
+export const DOCUMENT =
+  /\.(?:mdx?|markdown|adoc|rst)$|(?<!(?:^|\/)(?:requirements[^/]*|cmakelists))\.txt$|(?:^|\/)(?:readme|licen[cs]e|changelog|contributing|notice|authors)$/i;
 
 type Read = z.output<typeof checkInput>["claims"][number] & {
   cut: boolean;
@@ -610,6 +613,19 @@ function judge(round: Round, claim: Read): Claim {
   };
 }
 
+// A claim backed up with lines needs no copy of it without them, which judging
+// would leave unsettled and so set the two against each other.
+function dropBare(claims: Read[]): Read[] {
+  const bare = ({ result, evidence }: Read) =>
+    result === "supported" && !evidence.length;
+  const lined = new Set(
+    claims
+      .filter((c) => c.result === "supported" && c.evidence.length && !c.cut)
+      .map((c) => keyOf(c.text)),
+  );
+  return claims.filter((c) => !bare(c) || !lined.has(keyOf(c.text)));
+}
+
 // The same claim twice is kept once, and settles nothing if its results differ.
 function merge(claims: Claim[]): Claim[] {
   const merged = new Map<string, Claim>();
@@ -617,11 +633,7 @@ function merge(claims: Claim[]): Claim[] {
     const key = keyOf(claim.text);
     const first = merged.get(key);
     if (!first) merged.set(key, claim);
-    else if (first.result === claim.result) {
-      // The copy with lines shows the person why.
-      if (claim.result === "supported" && !first.evidence.length)
-        merged.set(key, claim);
-    } else
+    else if (first.result !== claim.result)
       merged.set(
         key,
         unsettled(
@@ -701,7 +713,7 @@ export async function checkAnswer(
 
     const shown = find(round, stronger?.quotes ?? []);
     const better = clean(tidy(stronger?.text ?? "", shown.evidence));
-    const claimed = merge(read.map((claim) => judge(round, claim)));
+    const claimed = merge(dropBare(read).map((claim) => judge(round, claim)));
     const check: CheckedAnswer = {
       claims: [...leftOut(kept.check?.claims ?? [], claimed), ...claimed],
       stronger:

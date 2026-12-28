@@ -995,11 +995,49 @@ test("a document is never proof of a résumé claim", () => {
     ],
     stronger: checked.stronger,
   });
-  for (const path of ["README.md", "docs/chat.mdx", "NOTES.txt", "a.rst"])
+  for (const path of [
+    "README.md",
+    "docs/chat.mdx",
+    "NOTES.txt",
+    "a.rst",
+    "README",
+    "docs/readme",
+    "LICENSE",
+    "a/b/Licence",
+    "CHANGELOG",
+    "Contributing",
+    "NOTICE",
+    "AUTHORS",
+    "README.markdown",
+    "docs/a.adoc",
+    "LICENSE.txt",
+  ])
     assert.deepEqual(neverFalse(from(path)), {
       claims: [{ ...neutral, text }],
       stronger: null,
     });
   const both = from("README.md", "src/chat.ts");
   assert.deepEqual(neverFalse(both), both);
+});
+
+test("code and build files are proof of a résumé claim", () => {
+  for (const path of [
+    "src/readme.ts",
+    "src/license/check.ts",
+    "requirements.txt",
+    "api/requirements-dev.txt",
+    "CMakeLists.txt",
+    "native/cmakelists.txt",
+  ]) {
+    const claims: CheckedAnswer = {
+      claims: [
+        {
+          ...checked.claims[1],
+          evidence: [{ path, from: 1, to: 1, quote: "flask==3.0.0" }],
+        },
+      ],
+      stronger: null,
+    };
+    assert.deepEqual(neverFalse(claims), claims, path);
+  }
 });

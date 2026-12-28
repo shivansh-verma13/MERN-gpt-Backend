@@ -952,11 +952,14 @@ test("a spoken answer uses one more request from the same share as its round", a
     assert.equal(reply.data.version, after.version);
     assert.equal(after.reserved.sent, before.reserved.sent + 1);
     assert.equal(after.requestsUsed, before.requestsUsed);
+    // A round with code holds a request its writer's one left unused, so its
+    // first recording takes that. Without code, one more is set aside.
     assert.deepEqual(await s.usage(u.id), {
       ...usage,
-      ...(repo
-        ? { code: usage.code + 1 }
-        : { account: usage.account + 1, practice: usage.practice + 1 }),
+      ...(!repo && {
+        account: usage.account + 1,
+        practice: usage.practice + 1,
+      }),
     });
     assert.equal((await speak(round)).status, 409);
     assert.equal(
@@ -1007,8 +1010,11 @@ test("limits answer 429 with which limit and when it resets", async (t) => {
       "X-Audio-Consent": "true",
     },
   );
-  assert.equal(reply.status, 429);
-  assert.equal(reply.data.limit, "site");
+  // The first takes what the round already holds.
+  assert.equal(reply.status, 200, reply.text);
+  const refused = await speakTo(s, u, await s.get(u, round.id));
+  assert.equal(refused.status, 429);
+  assert.equal(refused.data.limit, "site");
 });
 
 test("a stopped round can be retried, three times at most, and not for a final reason", async (t) => {
@@ -1357,7 +1363,7 @@ test("a question takes two recordings, and a third is refused before anything is
     failure = new ApiError({ status, message: "SECRET busy" });
     assert.equal((await speak()).status, 502);
   }
-  assert.equal((await s.usage(u.id)).code, 14);
+  assert.equal((await s.usage(u.id)).code, 13);
   // One that fails after it was sent does count.
   failure = new Error("could not read the audio");
   assert.equal((await speak()).status, 502);
@@ -1976,4 +1982,39 @@ test("at the default limits a code round has room for its six recordings, and no
     s.body({ repo: REPO }),
   );
   assert.deepEqual([another.status, another.data.limit], [429, "site"]);
+});
+
+test("recordings called off while they are counted set no more and more aside", async (t) => {
+  const s = await setup(t, {
+    timeout: 300,
+    codeDailyLimit: undefined,
+    transcribe: async () => ({ transcript: "Hello there.", tokens: 1 }),
+  });
+  const u = await s.user();
+  let round = await s.ready(u, { repo: REPO });
+  const update = s.store.update.bind(s.store);
+  // Outlasts the time the request has, once its count is saved.
+  let late = true;
+  t.mock.method(
+    s.store,
+    "update",
+    async (...args: Parameters<typeof update>) => {
+      const saved = await update(...args);
+      if (late && "recordings" in args[3] && "reserved" in args[3])
+        await new Promise((r) => setTimeout(r, 400));
+      return saved;
+    },
+  );
+  for (let i = 0; i < 6; i++) {
+    const reply = await speakTo(s, u, round);
+    assert.equal(reply.status, 504, reply.text);
+    round = await s.get(u, round.id);
+  }
+  const row = await s.row(round.id);
+  assert.deepEqual(row.recordings, []);
+  const held = (await s.usage(u.id)).code - row.reserved.sent;
+  assert.ok(held <= 12 - row.requestsUsed + 1, `${held} set aside`);
+  late = false;
+  const seventh = await speakTo(s, u, round);
+  assert.equal(seventh.status, 200, seventh.text);
 });

@@ -1474,19 +1474,23 @@ for (const [name, open] of stores) {
       },
     );
     fail = false;
-    const find = s.store.find.bind(s.store);
+    const find = s.store.findFields.bind(s.store);
     let raced = false;
-    t.mock.method(s.store, "find", async (...args: Parameters<typeof find>) => {
-      const rows = await find(...args);
-      if (!raced && (args[1] as Partial<CodeRound>).status === "stopped") {
-        raced = true;
-        await s.jobs.retry(id);
-        // On until the retried job has set aside and sent its request.
-        while (s.writer.calls.length < 2)
-          await new Promise((resolve) => setTimeout(resolve, 2));
-      }
-      return rows;
-    });
+    t.mock.method(
+      s.store,
+      "findFields",
+      async (...args: Parameters<typeof find>) => {
+        const rows = await find(...args);
+        if (!raced && (args[1] as Partial<CodeRound>).status === "stopped") {
+          raced = true;
+          await s.jobs.retry(id);
+          // On until the retried job has set aside and sent its request.
+          while (s.writer.calls.length < 2)
+            await new Promise((resolve) => setTimeout(resolve, 2));
+        }
+        return rows;
+      },
+    );
     assert.equal(await settleStale(s.store, s.time.clock.now()), 0);
     assert.equal(raced, true);
     assert.equal((await s.get(id)).status, "writing");
@@ -1946,13 +1950,17 @@ test("settling stale rounds leaves one saved since it was read", async (t) => {
   const s = await setup(t);
   const id = await s.add();
   await s.store.update("code_rounds", id, {}, { status: "stopped" });
-  const find = s.store.find.bind(s.store);
-  t.mock.method(s.store, "find", async (...args: Parameters<typeof find>) => {
-    const rows = structuredClone(await find(...args));
-    if (rows.length)
-      await s.store.update("code_rounds", id, {}, { version: 1 });
-    return rows;
-  });
+  const find = s.store.findFields.bind(s.store);
+  t.mock.method(
+    s.store,
+    "findFields",
+    async (...args: Parameters<typeof find>) => {
+      const rows = structuredClone(await find(...args));
+      if (rows.length)
+        await s.store.update("code_rounds", id, {}, { version: 1 });
+      return rows;
+    },
+  );
   assert.equal(await settleStale(s.store, START), 0);
   assert.equal(left(await s.get(id)), 12);
 });
@@ -2081,4 +2089,53 @@ test("the reasons a retry can't get past are there for the routes", () => {
   assert.ok(FINAL.includes("budget"));
   assert.ok(FINAL.includes("too_big"));
   assert.ok(!FINAL.includes("ai_quota"));
+});
+
+// How often each kind of read is made.
+function reads(t: TestContext, store: Store) {
+  const seen: Record<string, number> = {};
+  for (const method of ["find", "findFields"] as const) {
+    const real = (store[method] as (...args: unknown[]) => unknown).bind(store);
+    t.mock.method(store, method, (...args: unknown[]) => {
+      const { status } = args[1] as { status?: string };
+      const kind = status ?? (args[0] as string);
+      seen[kind] = (seen[kind] ?? 0) + 1;
+      return real(...args);
+    });
+  }
+  return seen;
+}
+
+test("ended rounds and repo copies are swept at the start and then hourly", async (t) => {
+  const s = await setup(t);
+  const seen = reads(t, s.store);
+  const server = fakeClock();
+  settleStaleInBackground(s.store, server.clock);
+  await server.advance(2 * 3_600_000 - 1);
+  assert.deepEqual(seen, {
+    reading: 60,
+    writing: 60,
+    planning: 60,
+    stopped: 2,
+    completed: 2,
+    repo_snapshots: 2,
+  });
+});
+
+test("repo copies that can't be read do not fail the sweep", async (t) => {
+  const s = await setup(t);
+  const dead = await s.add("a");
+  const find = s.store.findFields.bind(s.store);
+  t.mock.method(
+    s.store,
+    "findFields",
+    async (...args: Parameters<typeof find>) => {
+      if (args[0] === "repo_snapshots") throw new Error("SECRET store down");
+      return find(...args);
+    },
+  );
+  assert.equal(await settleStale(s.store, START + STALE_MS + 1), 1);
+  assert.equal((await s.get(dead)).reserved.amount, 0);
+  assert.match(s.logs.join("\n"), /snapshot_sweep_failed/);
+  assert.doesNotMatch(s.logs.join("\n"), /SECRET/);
 });

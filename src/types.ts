@@ -78,6 +78,13 @@ export interface Store {
     limit: number,
     offset?: number,
   ): Promise<Tables[K][]>;
+  // The same rows as `find` from the first one, with only the named fields.
+  findFields<K extends Table, F extends keyof Tables[K] & string>(
+    table: K,
+    query: Partial<Tables[K]>,
+    fields: F[],
+    limit: number,
+  ): Promise<Pick<Tables[K], F>[]>;
   insert<K extends Table>(table: K, value: Tables[K]): Promise<void>;
   update<K extends Table>(
     table: K,

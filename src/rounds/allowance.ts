@@ -127,7 +127,10 @@ export function createAllowance(store: Store, limits: Limits) {
   // this happen once. Nothing is done for a round that has passed to another
   // job or, with `unchanged`, was saved since the caller read it. False then,
   // and when the round is gone.
-  async function settle(round: CodeRound, { unchanged = false } = {}) {
+  async function settle(
+    round: Pick<CodeRound, "id" | "jobId" | "version">,
+    { unchanged = false } = {},
+  ) {
     for (let attempt = 0; attempt < 5; attempt++) {
       const saved = await store.get("code_rounds", round.id);
       if (

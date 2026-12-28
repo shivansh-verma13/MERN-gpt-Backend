@@ -32,6 +32,7 @@ export const STALE_MS = 90_000,
   MAX_JOB_MS = 300_000;
 const BUSY_WAITS = [5000, 15_000];
 const SWEEP_MS = 120_000;
+const ENDED_SWEEP_MS = 3_600_000;
 // Of the rounds that have ended, only the newest. The rest are older and have
 // mostly been settled already.
 const ENDED_SWEPT = 50;
@@ -525,52 +526,77 @@ export function createJobs(deps: JobDeps) {
   };
 }
 
-// Stops the rounds whose process died and gives back what they never sent,
-// also for finished rounds. Removes repo copies whose round is gone. Returns
-// how many rounds it settled.
-export async function settleStale(store: Store, now = Date.now()) {
+// Stops the rounds whose process died and gives back what they never sent.
+// With `ended`, also settles what finished and stopped rounds still hold, and
+// removes repo copies whose round is gone. Returns how many rounds it settled.
+export async function settleStale(
+  store: Store,
+  now = Date.now(),
+  { ended = true } = {},
+) {
   // Settling takes nothing, so no limit matters here.
   const allowance = createAllowance(store, { dailyLimit: 0 });
   let settled = 0;
-  for (const status of [...ACTIVE, "stopped", "completed"] as const) {
-    const ended = status === "stopped" || status === "completed";
-    for (const round of await store.find(
-      "code_rounds",
-      { status },
-      ended ? ENDED_SWEPT : 1000,
-    )) {
-      const { amount, sent, writerAmount, writerSent } = round.reserved;
-      if (!ended && shownStatus(round, now) !== "stopped") continue;
-      const unsent = amount > sent || writerAmount > writerSent;
-      if (ended && !unsent) continue;
+  type Held = Pick<CodeRound, "id" | "jobId" | "version">;
+  // Retried since it was read, so its requests are wanted again.
+  async function settle(round: Held) {
+    if (await allowance.settle(round, { unchanged: true })) settled += 1;
+  }
+  const unsent = ({ reserved }: Pick<CodeRound, "reserved">) =>
+    reserved.amount > reserved.sent ||
+    reserved.writerAmount > reserved.writerSent;
+
+  for (const status of ACTIVE)
+    for (const round of await store.find("code_rounds", { status }, 1000)) {
+      if (shownStatus(round, now) !== "stopped") continue;
       try {
-        if (!ended) {
-          const patch = {
-            status: "stopped" as const,
-            stopReason: "interrupted",
-            version: round.version + 1,
-          };
-          const { id, version } = round;
-          // Saved by someone else just now, so it is not dead after all.
-          if (!(await store.update("code_rounds", id, { version }, patch)))
-            continue;
-          Object.assign(round, patch);
-        }
-        // Retried since it was read, so its requests are wanted again.
-        if (await allowance.settle(round, { unchanged: true })) settled += 1;
+        const patch = {
+          status: "stopped" as const,
+          stopReason: "interrupted",
+          version: round.version + 1,
+        };
+        const { id, version } = round;
+        // Saved by someone else just now, so it is not dead after all.
+        if (!(await store.update("code_rounds", id, { version }, patch)))
+          continue;
+        await settle(Object.assign(round, patch));
       } catch {
         log("settle_failed", {});
       }
     }
-  }
-  // They expire within a day, so there are never many.
-  for (const { id } of await store.find("repo_snapshots", {}, 100))
-    try {
-      if (!(await store.get("code_rounds", id)))
-        await store.remove("repo_snapshots", id, {});
-    } catch {
-      log("snapshot_remove_failed", {});
+  if (!ended) return settled;
+
+  for (const status of ["stopped", "completed"] as const)
+    for (const round of await store.findFields(
+      "code_rounds",
+      { status },
+      ["id", "jobId", "version", "reserved"],
+      ENDED_SWEPT,
+    )) {
+      if (!unsent(round)) continue;
+      try {
+        await settle(round);
+      } catch {
+        log("settle_failed", {});
+      }
     }
+  // They expire within a day, so there are never many.
+  try {
+    for (const { id } of await store.findFields(
+      "repo_snapshots",
+      {},
+      ["id"],
+      100,
+    ))
+      try {
+        if (!(await store.get("code_rounds", id)))
+          await store.remove("repo_snapshots", id, {});
+      } catch {
+        log("snapshot_remove_failed", {});
+      }
+  } catch {
+    log("snapshot_sweep_failed", {});
+  }
   return settled;
 }
 
@@ -590,10 +616,17 @@ export function settleStaleInBackground(
   store: Store,
   clock: Clock = idleClock,
 ): void {
-  const sweep = () =>
-    void settleStale(store, clock.now())
+  // Ended rounds are read at the start and then once an hour, as reading them
+  // so often would use much of the database's transfer.
+  let endedAt = -Infinity;
+  const sweep = () => {
+    const now = clock.now();
+    const ended = now - endedAt >= ENDED_SWEEP_MS;
+    if (ended) endedAt = now;
+    void settleStale(store, now, { ended })
       .catch(() => log("settle_stale_failed", {}))
       // Only now, so that one sweep never overlaps the next.
       .finally(() => clock.after(SWEEP_MS, sweep));
+  };
   sweep();
 }

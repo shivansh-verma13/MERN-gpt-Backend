@@ -9,7 +9,11 @@ import {
 import { RepoError } from "../code/types.js";
 import { demoReview } from "../interview.js";
 import type { Store } from "../types.js";
-import type { createAllowance } from "./allowance.js";
+import {
+  CODE_ROUND_REQUESTS,
+  PLAIN_ROUND_REQUESTS,
+  type createAllowance,
+} from "./allowance.js";
 import { checkClaim } from "./claims.js";
 import { coachAnswer } from "./coach.js";
 import type { Recorder } from "./record.js";
@@ -156,6 +160,10 @@ function recordingReplyFor(error: unknown, aborted: boolean, now: number) {
   );
 }
 
+// The most requests a round may send.
+const limitOf = (row: CodeRound) =>
+  row.repo ? CODE_ROUND_REQUESTS : PLAIN_ROUND_REQUESTS;
+
 export function createAnswering({
   store,
   config,
@@ -237,19 +245,14 @@ export function createAnswering({
         return { recordings: recordings().filter((_, i) => i !== at) };
       });
     };
+    // What the round may still send, and this recording. What an earlier one
+    // set aside and never sent is used again.
     const more = () =>
       setAside(
         allowance,
         row,
         today(),
-        // One more than what is left.
-        {
-          main:
-            (row.reserved.day === today()
-              ? row.reserved.amount - row.reserved.sent
-              : 0) + 1,
-          writer: 0,
-        },
+        { main: limitOf(row) - row.requestsUsed + 1, writer: 0 },
         false,
       );
     // Asked of every fresh copy, before anything more is counted on it.
@@ -301,7 +304,7 @@ export function createAnswering({
         "ai_unavailable",
       );
     const question = row.questions[n - 1];
-    const limit = row.repo ? 12 : 5;
+    const limit = limitOf(row);
     const left = limit - row.requestsUsed;
     // Each later question keeps a request of its own.
     const later = row.questions.length - n;

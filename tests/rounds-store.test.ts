@@ -823,3 +823,27 @@ test("daily limits default to 18, 18 and 16, and are read from the settings", ()
     },
   );
 });
+
+for (const [name, open] of stores)
+  test(`${name}: only the named fields of the newest rows are read`, async () => {
+    const store = await open();
+    for (const [id, createdAt] of [
+      ["old", "2026-10-03T00:00:00.000Z"],
+      ["new", "2026-10-04T00:00:00.000Z"],
+    ])
+      await store.insert("repo_snapshots", {
+        id,
+        ownerId: "a",
+        data: "text",
+        expiresAt: new Date(Date.now() + 60_000),
+        createdAt,
+      } as never);
+    assert.deepEqual(
+      await store.findFields("repo_snapshots", { ownerId: "a" }, ["id"], 10),
+      [{ id: "new" }, { id: "old" }],
+    );
+    assert.deepEqual(
+      await store.findFields("repo_snapshots", {}, ["id", "ownerId"], 1),
+      [{ id: "new", ownerId: "a" }],
+    );
+  });

@@ -68,6 +68,14 @@ export class JsonStore implements Store {
     limit: number,
     offset = 0,
   ) {
+    return this.matching(table, query, limit, offset);
+  }
+  private matching<K extends Table>(
+    table: K,
+    query: Partial<Tables[K]>,
+    limit: number,
+    offset: number,
+  ) {
     return structuredClone(
       Object.values(this.rows[table])
         .filter((v) =>
@@ -81,6 +89,20 @@ export class JsonStore implements Store {
           ),
         )
         .slice(offset, offset + limit) as Tables[K][],
+    );
+  }
+  async findFields<K extends Table, F extends keyof Tables[K] & string>(
+    table: K,
+    query: Partial<Tables[K]>,
+    fields: F[],
+    limit: number,
+  ) {
+    return this.matching(table, query, limit, 0).map(
+      (row) =>
+        Object.fromEntries(fields.map((field) => [field, row[field]])) as Pick<
+          Tables[K],
+          F
+        >,
     );
   }
   async insert<K extends Table>(table: K, value: Tables[K]) {
@@ -247,6 +269,21 @@ export class MongoStore implements Store {
       .skip(offset)
       .limit(limit)
       .toArray()) as unknown as Tables[K][];
+  }
+  async findFields<K extends Table, F extends keyof Tables[K] & string>(
+    table: K,
+    query: Partial<Tables[K]>,
+    fields: F[],
+    limit: number,
+  ) {
+    const projection = Object.fromEntries(fields.map((field) => [field, 1]));
+    return (await this.collection(table)
+      .find(query as Filter<Document>, {
+        projection: { ...projection, _id: 0 },
+      })
+      .sort({ createdAt: -1, id: 1 })
+      .limit(limit)
+      .toArray()) as unknown as Pick<Tables[K], F>[];
   }
   async insert<K extends Table>(table: K, value: Tables[K]) {
     await this.collection(table).insertOne({ ...value });

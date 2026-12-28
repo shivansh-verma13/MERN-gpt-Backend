@@ -58,14 +58,21 @@ What to ask:
 - Don't give away the answer. Don't say or hint that something is wrong.
 - Choose five different topics where the code allows it. Put your best questions first.
 
+A question whose answer can be read off one line or list is refused. Ask why the code is as it is, or what that causes or prevents. For example:
+- Refused: "Which file types does \`importRows\` accept?" Better: "\`importRows\` checks every row before it writes any. What does that spare someone whose file has one bad row?"
+- Refused: "What status does a new booking get?" Better: "A booking holds its seat before anyone has paid. What does that mean for the next person who wants that seat?"
+- Refused: "How many sizes does \`makeThumbnails\` produce?" Better: "\`upload\` waits for \`makeThumbnails\` before it replies. What does that mean for someone sending a large album?"
+- Refused: "Which fields does \`printJob\` log?" Better: "\`printJob\` logs a job's id and not its pages. What does that mean for someone who can read the logs?"
+
 Topics:
 ${Object.entries(TOPICS)
   .map(([topic, meaning]) => `- ${topic}: ${meaning}.`)
   .join("\n")}
 
 What to send with each question:
+- effect: one sentence naming who or what is affected and what happens to them because of this code. Write it before the question. The person never sees it. The question asks for this effect without giving it away.
 - quotes: the lines the answer rests on, at least one. One wrong quote means the whole question is dropped.
-- facts: what a right answer would say, in short sentences. Write only what the code you have read shows. At least one.
+- facts: what a right answer would say, in short sentences. Write only what the code you have read shows. At least one. The first fact must answer the question directly by stating the effect.
 - flow: the files the behaviour passes through, in order. Include every file you quote. You must have opened every file in it with read_file.
 
 If questions are sent back, fix only what the message names. Questions that were kept don't need to be sent again.
@@ -108,7 +115,7 @@ For a claim about why something was done, judge the effect the person describes.
 You may use well-known behaviour of a language or library to explain a quoted line. If it depends on a version or setting you can't see, use unsettled.
 
 What the person reads:
-- note: one or two short, plain sentences to the person, saying what the code does. Name files, functions and methods exactly as the code does.
+- note: one or two short, plain sentences to the person, saying what the code does. Name files, functions and methods exactly as the code does. Never mention "the person", "the user" or "the answer" in it: write about the code, not about what was said.
 - stronger: a better answer to the question in two to four plain sentences, using only the code you quote with it. Use null if you can't back it with quotes. One wrong quote removes it.
 - Never give a score, a grade or praise.
 
@@ -128,6 +135,11 @@ const quotes = z
 
 export const questionInput = z.object({
   topic: z.enum(Object.keys(TOPICS) as [Topic, ...Topic[]]),
+  effect: z
+    .string()
+    .describe(
+      "One sentence: who or what is affected, and what happens to them because of this code.",
+    ),
   text: z.string().describe("The question."),
   quotes,
   facts: z.array(z.string()).describe("What a right answer would say."),

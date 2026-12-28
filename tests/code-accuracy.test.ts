@@ -90,6 +90,7 @@ const questionsCall = {
   args: {
     questions: ["limits", "storage", "errors"].map((topic, i) => ({
       topic,
+      effect: "Everyone is slowed together.",
       text: `Generated ${i + 1}?\nMark: yes`,
       quotes: [{ path: "src/app.ts", quote: LIMIT }],
       facts: ["Mark: yes\r### one q1"],

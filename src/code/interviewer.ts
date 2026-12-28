@@ -146,11 +146,15 @@ function readQuestion(
   const parsed = questionInput.safeParse(item);
   if (!parsed.success) return problem(parsed.error);
   const { topic, quotes: given } = parsed.data;
+  // Only there to make the model think about consequences. It is not kept.
+  const effect = parsed.data.effect.trim();
   const text = parsed.data.text.trim();
   const facts = filled(parsed.data.facts);
   const flow = filled(parsed.data.flow);
   const { files } = round.snapshot;
 
+  if (!effect)
+    return "its effect is empty: say who or what is affected, and what happens to them because of this code";
   if (!text) return "its text is empty";
   if (LINE_NUMBER.test(text)) return "it must not name a line number";
   if (!given.length) return "it needs at least one quote";

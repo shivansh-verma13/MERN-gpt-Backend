@@ -91,6 +91,7 @@ const lastError = (request: Request) => {
 
 const ask = (text: string, extra: object = {}) => ({
   topic: "storage",
+  effect: "Whoever saved a note can later be told apart from others.",
   text,
   quotes: [{ path: "src/notes.ts", quote: SAVE }],
   facts: ["Each note is saved with its owner."],
@@ -189,6 +190,32 @@ test("the instructions ask for five questions and state the rules", async () => 
   assert.match(system, /complete lines/i);
 });
 
+test("the instructions ask for an effect and refuse one-line questions", async () => {
+  const { model, requests } = scripted(reply(opened, questions(...good(3))));
+  await prepareQuestions(startRound(snapshot()), model, signal);
+  const { system, tools } = requests[0];
+  assert.match(system, /effect: one sentence/i);
+  assert.match(system, /without giving it away/i);
+  assert.match(system, /first fact must answer the question/i);
+  assert.match(system, /read off one line or list is refused/i);
+  assert.ok((system.match(/^- Refused: .+ Better: .+$/gm) ?? []).length >= 3);
+  assert.match(system, /hint that something is wrong/i);
+  const [submit] = tools.slice(-1);
+  const { items } = (
+    submit.schema as {
+      properties: {
+        questions: {
+          items: { required: string[]; properties: Record<string, unknown> };
+        };
+      };
+    }
+  ).properties.questions;
+  const keys = Object.keys(items.properties);
+  assert.ok(keys.indexOf("effect") >= 0);
+  assert.ok(keys.indexOf("effect") < keys.indexOf("text"));
+  assert.ok(items.required.includes("effect"));
+});
+
 test("preparing stops after 5 requests and the spare", async () => {
   const round = startRound(snapshot());
   const { model, requests } = scripted(reply(opened, questions(...good(2))));
@@ -262,6 +289,8 @@ const unusable: [string, object, RegExp][] = [
   ["a made-up file in flow", { flow: ["src/none.ts"] }, /src\/none\.ts/],
   ["an unknown topic", { topic: "gossip" }, /topic/],
   ["no text", { text: " " }, /text/],
+  ["a blank effect", { effect: " " }, /effect is empty.*who or what/],
+  ["a missing effect", { effect: undefined }, /check effect/],
   ["a line number", { text: "What does line 40 do?" }, /line number/],
   [
     "a very short quote",
@@ -417,6 +446,10 @@ test("the message to check holds everything as labelled data", async () => {
   assert.match(system, /different words/i);
   assert.match(system, /directly conflict/i);
   assert.match(system, /line before or after/i);
+  assert.match(
+    system,
+    /never mention "the person", "the user" or "the answer"/i,
+  );
   const [submit] = requests[0].tools.slice(-1);
   const { properties } = (
     submit.schema as {
@@ -1108,3 +1141,21 @@ test("overall: contradicted first, then supported, then unsettled", () => {
   assert.equal(of("unsettled", "supported"), "supported");
   assert.equal(of("unsettled"), "unsettled");
 });
+
+for (const result of ["supported", "contradicted"])
+  test(`a ${result} claim with escaped quotes keeps its result`, async () => {
+    const lines = `${PROXY}\n${LIMIT}`;
+    const escaped = JSON.stringify(lines).slice(1, -1);
+    const { checked, requests } = await check([
+      reply(
+        verdict([
+          claim({ result, quotes: [{ path: "src/app.ts", quote: escaped }] }),
+        ]),
+      ),
+    ]);
+    assert.equal(requests.length, 1);
+    assert.equal(checked.claims[0].result, result);
+    assert.deepEqual(checked.claims[0].evidence, [
+      { path: "src/app.ts", from: 1, to: 2, quote: lines },
+    ]);
+  });

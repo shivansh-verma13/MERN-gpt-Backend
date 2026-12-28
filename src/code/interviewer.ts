@@ -271,20 +271,36 @@ const NO_TOOLS: ReturnType<typeof createTools> = {
   }),
 };
 
+// What the reader found worth asking about, and the files it passes through.
+export type Lead = { behaviour: string; paths: string[] };
+
+const listing = (tools: ReturnType<typeof createTools>) =>
+  tools.run("list_files", { folder: "" }).output;
+
 export async function prepareQuestions(
   round: Round,
   { reader, writer }: { reader: AgentModel; writer: AgentModel },
   signal: AbortSignal,
   onStep?: (step: string) => void,
 ): Promise<CodeQuestion[]> {
+  const leads = await readRepo(round, reader, signal, onStep);
+  return writeQuestions(round, leads, writer, signal, onStep);
+}
+
+export async function readRepo(
+  round: Round,
+  reader: AgentModel,
+  signal: AbortSignal,
+  onStep?: (step: string) => void,
+): Promise<Lead[]> {
   const tools = createTools(round.snapshot, round.ledger);
-  const repo = tools.run("list_files", { folder: "" }).output;
+  const repo = listing(tools);
   const searches = FIRST_SEARCHES.map(
     (text) => tools.run("search_code", { text }).output,
   );
   onStep?.("Listed the files and searched for what handles requests first");
 
-  const leads = await runAgent({
+  return runAgent({
     model: reader,
     budget: round.budget,
     maxRequests: READ_REQUESTS,
@@ -301,7 +317,16 @@ export async function prepareQuestions(
     onStep,
     signal,
   });
+}
 
+export async function writeQuestions(
+  round: Round,
+  leads: Lead[],
+  writer: AgentModel,
+  signal: AbortSignal,
+  onStep?: (step: string) => void,
+): Promise<CodeQuestion[]> {
+  const repo = listing(createTools(round.snapshot, round.ledger));
   // What the writer is shown is also all that its questions may rest on.
   const code = openedCode(round.snapshot, round.ledger, MAX_CODE);
   const shown = code.map(({ path, from, to }) => ({ path, from, to }));

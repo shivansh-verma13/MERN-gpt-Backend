@@ -2022,3 +2022,53 @@ test("a question and its facts are trimmed after tidying", async () => {
   assert.equal(list[2].text, "Who is the owner here?");
   assert.deepEqual(list[2].facts, ["Each note has an owner."]);
 });
+
+// Saved from before reading and writing were split, so that the split can't
+// change a request, a prompt or a limit.
+test("preparing sends exactly the requests saved in the fixture", async () => {
+  const sent: object[] = [];
+  const recorded =
+    (who: string, model: AgentModel): AgentModel =>
+    (request) => {
+      const { system, messages, tools, mustCall } = request;
+      sent.push(structuredClone({ who, system, messages, tools, mustCall }));
+      return model(request);
+    };
+  const [one, two, three] = good(3);
+  const round = startRound(snapshot());
+  const list = await prepareQuestions(
+    round,
+    {
+      reader: recorded(
+        "reader",
+        scripted(
+          reply(opened, search("redis")),
+          reply(submitReading(lead("NOTES.md"))),
+          reply(submitReading(lead("src/notes.ts"))),
+        ).model,
+      ),
+      // The first answer falls short, so the round's spare is used.
+      writer: recorded(
+        "writer",
+        scripted(reply(questions(one, two)), reply(questions(three))).model,
+      ),
+    },
+    signal,
+  );
+  const saved = await readFile(
+    new URL("./fixtures/prepare-requests.json", import.meta.url),
+    "utf8",
+  );
+  assert.deepEqual(
+    JSON.parse(
+      JSON.stringify({
+        sent,
+        list,
+        used: round.budget.used,
+        spare: round.spare.left,
+        ledger: round.ledger,
+      }),
+    ),
+    JSON.parse(saved),
+  );
+});

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { ApiError } from "@google/genai";
 import type { Express, Request, RequestHandler, Response } from "express";
 import { z } from "zod";
 import { HttpError, type Config } from "../app.js";
@@ -27,6 +28,7 @@ import {
 } from "./answer.js";
 import { exportRound } from "./export.js";
 import { createJobs, FINAL, shownStatus, StillRunning } from "./job.js";
+import { isBusy } from "./models.js";
 import { plainQuestions } from "./plan.js";
 import { createRecorder } from "./record.js";
 import { removeContacts } from "./redact.js";
@@ -91,6 +93,10 @@ const RatingInput = z.object({
   // Sending the question along with a rating is not offered yet.
   share: z.literal(false).default(false),
 });
+
+// The transcriber passes on the SDK's own errors.
+const isBusyClip = (error: unknown) =>
+  isBusy(error) || (error instanceof ApiError && error.status >= 500);
 
 function parse<T>(schema: z.ZodType<T>, body: unknown): T {
   const parsed = schema.safeParse(body);
@@ -162,10 +168,14 @@ export function present(round: CodeRound, now: number) {
             wouldSettle: claim.wouldSettle,
           }))
           .filter(({ id }) => !reported(n, id)),
-        stronger: checked.stronger && {
-          text: checked.stronger.text,
-          evidence: checked.stronger.evidence.map(lines),
-        },
+        // It may repeat what was reported as wrong.
+        stronger:
+          checked.stronger && !round.reports.some((each) => each.n === n)
+            ? {
+                text: checked.stronger.text,
+                evidence: checked.stronger.evidence.map(lines),
+              }
+            : null,
       },
       coaching: coaching && {
         worked: coaching.worked.map(({ quote, why }) => ({ quote, why })),
@@ -725,8 +735,24 @@ export function registerCodeRounds(
       const ownerId = res.locals.user.id;
       const round = await own(id, ownerId);
       let latest = round;
+      let notCounted = async () => {};
+      const { transcribe } = config;
       await transcribeClip(req, res, {
-        config,
+        config: {
+          ...config,
+          // A busy service gave no result, so that try is not one of the
+          // question's recordings.
+          transcribe:
+            transcribe &&
+            (async (...clip) => {
+              try {
+                return await transcribe(...clip);
+              } catch (error) {
+                if (isBusyClip(error)) await notCounted().catch(() => {});
+                throw error;
+              }
+            }),
+        },
         blocked: blocked(req),
         locks,
         id,
@@ -739,7 +765,7 @@ export function registerCodeRounds(
         count: async () => {
           latest = await own(id, ownerId);
           if (latest.version !== round.version) throw changed();
-          await answering.countSpoken(
+          notCounted = await answering.countSpoken(
             latest,
             AbortSignal.timeout(config.timeout),
           );

@@ -1,11 +1,13 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { ApiError } from "@google/genai";
 import { createApp, type Config } from "../src/app.js";
 import { AgentError, type AgentModel } from "../src/code/agent.js";
 import type { fetchSnapshot } from "../src/code/github.js";
 import { RepoError } from "../src/code/types.js";
 import { JsonStore } from "../src/store.js";
+import { ANSWER_MS } from "../src/rounds/answer.js";
 import { interviewerFrom } from "../src/runtime.js";
 
 const origin = "http://localhost:5174";
@@ -128,7 +130,19 @@ async function setup(t: TestContext, options: Options = {}) {
     ...overrides
   } = options;
   const store = await new JsonStore().init();
-  const time = { now: START };
+  // Time passes, and timers run, only when a test says so.
+  const timers = new Set<{ at: number; run: () => void }>();
+  const time = {
+    now: START,
+    advance(ms: number) {
+      time.now += ms;
+      for (const timer of timers)
+        if (timer.at <= time.now) {
+          timers.delete(timer);
+          timer.run();
+        }
+    },
+  };
   const sent: string[] = [];
   const downloads: string[] = [];
   const behaviour = { reader, writer };
@@ -151,9 +165,9 @@ async function setup(t: TestContext, options: Options = {}) {
     clock: {
       now: () => time.now,
       after(ms, run) {
-        const timer = setTimeout(run, ms);
-        timer.unref();
-        return () => clearTimeout(timer);
+        const timer = { at: time.now + ms, run };
+        timers.add(timer);
+        return () => void timers.delete(timer);
       },
     },
     interviewer: {
@@ -1291,4 +1305,162 @@ test("live rounds get Gemini's models, and none where no job could carry on", ()
     interviewerFrom({ AI_PROVIDER: "openai" }, 1000, false),
     undefined,
   );
+});
+
+// A reply to a check that is sent back, so that another request follows.
+const unusable = () =>
+  reply("submit_check", {
+    claims: [
+      {
+        text: "something that was never said",
+        result: "supported",
+        quotes: [],
+        absent: [],
+        note: "",
+      },
+    ],
+  });
+
+test("a question takes two recordings, and a third is refused before anything is taken", async (t) => {
+  let heard = 0;
+  let failure: Error | null = null;
+  const s = await setup(t, {
+    transcribe: async () => {
+      heard += 1;
+      if (failure) throw failure;
+      return { transcript: "I saved the owner.", tokens: 1 };
+    },
+  });
+  const u = await s.user();
+  let round = await s.ready(u, { repo: REPO });
+  const speak = async () => {
+    const reply = await s.call(
+      u,
+      `/api/code-rounds/${round.id}/transcribe`,
+      "POST",
+      Buffer.alloc(200),
+      {
+        "Content-Type": "audio/webm",
+        "X-Interview-Version": String(round.version),
+        "X-Audio-Consent": "true",
+      },
+    );
+    round = await s.get(u, round.id);
+    return reply;
+  };
+  // A busy reply counts for the day, and not against the two.
+  for (const status of [500, 503]) {
+    failure = new ApiError({ status, message: "SECRET busy" });
+    assert.equal((await speak()).status, 502);
+  }
+  assert.equal((await s.usage(u.id)).code, 14);
+  // One that fails after it was sent does count.
+  failure = new Error("could not read the audio");
+  assert.equal((await speak()).status, 502);
+  failure = null;
+  assert.equal((await speak()).status, 200);
+
+  const before = await s.row(round.id);
+  const usage = await s.usage(u.id);
+  const refused = await speak();
+  assert.equal(refused.status, 409);
+  assert.equal(refused.data.code, "recording_limit");
+  assert.match(refused.data.error, /[Tt]ype your answer/);
+  assert.equal(heard, 4);
+  assert.deepEqual(await s.row(round.id), before);
+  assert.deepEqual(await s.usage(u.id), usage);
+
+  // The next question has two of its own.
+  round = (await s.answer(u, round, 1)).data;
+  assert.equal((await speak()).status, 200);
+});
+
+test("a whole answer has 50 seconds, and each request its own time limit", async (t) => {
+  assert.equal(ANSWER_MS, 50_000);
+  const s = await setup(t, { timeout: 30_000 });
+  const u = await s.user();
+  const round = await s.ready(u, { repo: REPO });
+  // Longer than one request may take, between the two of them.
+  let asked = 0;
+  s.behaviour.reader = (request) => {
+    s.time.advance(24_000);
+    return ++asked === 1 ? unusable() : answers()(request);
+  };
+  const reply = await s.answer(u, round, 1);
+  assert.equal(reply.status, 200, reply.text);
+  assert.equal(asked, 2);
+});
+
+test("once an answer's time is up, nothing more is sent", async (t) => {
+  let slow = 0;
+  const s = await setup(t, {
+    timeout: 60_000,
+    download: async () => {
+      s.time.advance(slow);
+      return snapshotOf();
+    },
+  });
+  const u = await s.user();
+  const round = await s.ready(u, { repo: REPO });
+  const prepared = await s.row(round.id);
+  const sent = s.sent.length;
+
+  // All of it goes on reading the repo again.
+  await s.store.remove("repo_snapshots", round.id, {});
+  slow = ANSWER_MS;
+  const late = await s.answer(u, round, 1);
+  assert.equal(late.status, 504, late.text);
+  assert.equal(late.data.code, "timeout");
+  assert.equal(s.sent.length, sent);
+  assert.deepEqual((await s.row(round.id)).reserved, prepared.reserved);
+
+  // Or on a first request, after which a second would have followed.
+  slow = 0;
+  s.behaviour.reader = () => {
+    s.time.advance(ANSWER_MS);
+    return unusable();
+  };
+  const after = await s.answer(u, await s.get(u, round.id), 1);
+  assert.equal(after.status, 504, after.text);
+  assert.equal(after.data.code, "timeout");
+  assert.equal(s.sent.length, sent + 1);
+  assert.equal((await s.row(round.id)).answers.length, 0);
+});
+
+test("one request that takes too long times out the answer", async (t) => {
+  const s = await setup(t, { timeout: 20_000 });
+  const u = await s.user();
+  const round = await s.ready(u);
+  const sent = s.sent.length;
+  s.behaviour.reader = () => new Promise<never>(() => {});
+  const waiting = s.answer(u, round, 1);
+  await until(() => s.sent.length > sent);
+  s.time.advance(20_000);
+  const reply = await waiting;
+  assert.equal(reply.status, 504, reply.text);
+  assert.equal(reply.data.code, "timeout");
+});
+
+test("a report takes the stronger answer out of the review and the export", async (t) => {
+  const s = await setup(t);
+  const u = await s.user();
+  const round = await s.ready(u, { repo: REPO });
+  await s.answer(u, round, 1);
+  const [given] = (await s.row(round.id)).answers;
+  const stronger = { text: "Zyx is a stronger answer.", evidence: [] };
+  await s.store.update(
+    "code_rounds",
+    round.id,
+    {},
+    {
+      answers: [{ ...given, checked: { ...given.checked!, stronger } }],
+    },
+  );
+  const shown = await s.get(u, round.id);
+  assert.equal(shown.answers[0].checked.stronger.text, stronger.text);
+  const path = `/api/code-rounds/${round.id}/export`;
+  assert.match((await s.call(u, path)).text, /Zyx/);
+  const reported = await s.send(u, shown, "reports", { n: 1, claim: 0 });
+  assert.equal(reported.data.answers[0].checked.stronger, null);
+  assert.doesNotMatch((await s.call(u, path)).text, /Zyx/);
 });

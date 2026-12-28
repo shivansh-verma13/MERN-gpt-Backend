@@ -1,6 +1,6 @@
 import type { Response } from "express";
 import { HttpError, type Config } from "../app.js";
-import { AgentError, Budget } from "../code/agent.js";
+import { AgentError, Budget, type AgentModel } from "../code/agent.js";
 import {
   checkAnswer,
   type CheckedAnswer,
@@ -20,12 +20,17 @@ import {
   setAside,
   Stop,
   Superseded,
+  unlessAborted,
   type Share,
 } from "./sending.js";
 import type { CodeRound, Coaching, Kind } from "./types.js";
 
 // The most requests an answer of each kind may use.
 const MOST: Record<Kind, number> = { code: 2, connect: 3, resume: 1, role: 1 };
+// A whole answer. The website's proxy waits 55 seconds.
+export const ANSWER_MS = 50_000;
+// The recordings that each question of a live round may have written out.
+const MAX_RECORDINGS = 2;
 const ATTEMPTS = 5;
 
 export const changed = () =>
@@ -70,7 +75,7 @@ function replyFor(error: unknown, aborted: boolean, now: number) {
     const limit = error.reason.slice(0, -"_limit".length);
     return limitReached(limit as "account" | "site" | "writer", now);
   }
-  if (aborted)
+  if (aborted || (error instanceof Stop && error.reason === "timeout"))
     return new HttpError(504, `The check took too long. ${lost}`, "timeout");
   if (error instanceof RepoError || error instanceof Stop)
     return new HttpError(
@@ -138,9 +143,43 @@ export function createAnswering({
     throw changed();
   }
 
+  // Each single request has its own time, within the time of the whole answer.
+  const timed =
+    (model: AgentModel): AgentModel =>
+    async (request) => {
+      const limit = new AbortController();
+      const cancel = clock.after(config.timeout, () =>
+        limit.abort(new Stop("timeout")),
+      );
+      const signal = AbortSignal.any([request.signal, limit.signal]);
+      try {
+        return await unlessAborted(model({ ...request, signal }), signal);
+      } finally {
+        cancel();
+      }
+    };
+
   // A spoken answer takes one more from the same share as its round. It is not
-  // one of the round's 12.
+  // one of the round's 12. Returns a way to stop it counting against the
+  // question's recordings.
   async function countSpoken(row: CodeRound, signal: AbortSignal) {
+    const n = row.answers.length + 1;
+    const recordings = () => row.recordings ?? [];
+    if (recordings().filter((each) => each === n).length >= MAX_RECORDINGS)
+      throw new HttpError(
+        409,
+        "This question has had its recordings. Type your answer instead.",
+        "recording_limit",
+      );
+    let counted = false;
+    const giveBack = async () => {
+      if (!counted) return;
+      counted = false;
+      await write(row, () => {
+        const at = recordings().indexOf(n);
+        return { recordings: recordings().filter((_, i) => i !== at) };
+      });
+    };
     const more = () =>
       setAside(
         allowance,
@@ -169,14 +208,21 @@ export function createAnswering({
         check: open,
         short: (left, { day }) => day !== today() || left <= 0,
         reserve: more,
-        state: () => ({}),
-        write: (patch) => tryWrite(row, patch),
+        state: () => ({ recordings: [...recordings(), n] }),
+        write: async (patch) => {
+          const saved = await tryWrite(row, patch);
+          if (saved && patch.recordings) counted = true;
+          return saved;
+        },
         drop: () => new Superseded(),
       });
     } catch (error) {
+      // It was never sent.
+      await giveBack().catch(() => {});
       throw replyFor(error, signal.aborted, clock.now());
     }
     record.count("requests:transcribe");
+    return giveBack;
   }
 
   // Checks or coaches the answer to question `n` of a ready round.
@@ -222,7 +268,7 @@ export function createAnswering({
       if (!res.writableEnded) controller.abort();
     };
     res.on("close", closed);
-    const timer = setTimeout(() => controller.abort(), config.timeout);
+    const cancel = clock.after(ANSWER_MS, () => controller.abort());
     const started = clock.now();
     let result = "ok";
 
@@ -253,7 +299,12 @@ export function createAnswering({
       onSent: (model) => record.count(`requests:${model}`),
       onBusy: (model) => record.count(`busy:${model}`),
     });
-    const model = meter.perRequest(meter.sending(models.reader, "main"));
+    const model = meter.perRequest(
+      meter.sending(
+        { ...models.reader, model: timed(models.reader.model) },
+        "main",
+      ),
+    );
 
     try {
       if (!question.code)
@@ -289,7 +340,7 @@ export function createAnswering({
         );
       throw reply;
     } finally {
-      clearTimeout(timer);
+      cancel();
       res.off("close", closed);
       record.step(row.id, {
         step: "answer",

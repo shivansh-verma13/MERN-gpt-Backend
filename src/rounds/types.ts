@@ -77,6 +77,8 @@ export type CodeRound = {
   integrity: IntegrityEvent[];
   // The requestId of each retry.
   retries?: string[];
+  // The question of each recording that counts against its limit.
+  recordings?: number[];
   version: number;
   createdAt: string;
   updatedAt: string;

@@ -75,6 +75,8 @@ export type CodeRound = {
     writerSent: number;
   };
   integrity: IntegrityEvent[];
+  // The requestId of each retry.
+  retries?: string[];
   version: number;
   createdAt: string;
   updatedAt: string;

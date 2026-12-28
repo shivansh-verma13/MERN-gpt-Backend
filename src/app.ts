@@ -9,9 +9,14 @@ import { z } from "zod";
 import type { Store, User, Session } from "./types.js";
 import { hashPassword, checkPassword, secret, digest } from "./auth.js";
 import { registerInterviews } from "./interview-routes.js";
+import { registerCodeRounds } from "./rounds/routes.js";
+import type { fetchSnapshot } from "./code/github.js";
+import type { JobDeps } from "./rounds/job.js";
+import type { Clock } from "./rounds/repos.js";
 import { createLimiter } from "./limits.js";
 import { liveAllowed, visitorOf } from "./visitor.js";
 import type { InterviewGenerate, Transcribe } from "./interview.js";
+type Models = JobDeps["models"];
 export type Config = {
   origin: string;
   production: boolean;
@@ -31,11 +36,17 @@ export type Config = {
   transcribe?: Transcribe;
   webRoot?: string;
   proxySecret?: string;
+  // What runs the practice rounds. Without it only rounds without AI start.
+  interviewer?: Models & { fetchSnapshot?: typeof fetchSnapshot };
+  clock?: Clock;
 };
 export class HttpError extends Error {
   constructor(
     public status: number,
     message: string,
+    // The practice rounds name each error, and may say more about it.
+    public code?: string,
+    public details?: object,
   ) {
     super(message);
   }
@@ -275,6 +286,7 @@ export function createApp(store: Store, config: Config) {
     }),
   );
   registerInterviews(app, store, config, protect, wrap);
+  registerCodeRounds(app, store, config, protect, wrap);
   app.use("/api", (_req, res) =>
     res.status(404).json({ error: "Endpoint not found." }),
   );
@@ -318,6 +330,8 @@ export function createApp(store: Store, config: Config) {
               : status === 413
                 ? "Request too large."
                 : "The request could not be completed.",
+          ...(error instanceof HttpError &&
+            error.code && { code: error.code, ...error.details }),
         });
     },
   );

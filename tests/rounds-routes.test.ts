@@ -1,0 +1,1294 @@
+import { test, type TestContext } from "node:test";
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { createApp, type Config } from "../src/app.js";
+import { AgentError, type AgentModel } from "../src/code/agent.js";
+import type { fetchSnapshot } from "../src/code/github.js";
+import { RepoError } from "../src/code/types.js";
+import { JsonStore } from "../src/store.js";
+import { interviewerFrom } from "../src/runtime.js";
+
+const origin = "http://localhost:5174";
+const START = Date.parse("2026-10-04T10:00:00.000Z");
+const DAY = "2026-10-04";
+const SHA = "a".repeat(40);
+const SAVE = "await notes.insertOne({ owner, text });";
+const REPO = "https://github.com/someone/thing";
+const RESUME = "Built a notes service that keeps each owner apart.";
+const ANSWER = "It saves the owner with each note.";
+
+const snapshotOf = (path = "src/notes.ts", line = SAVE) => ({
+  owner: "someone",
+  repo: "thing",
+  sha: SHA,
+  folder: "",
+  files: [{ path, text: `${line}\nreturn 1;\n` }],
+  skipped: [],
+  complete: true,
+});
+
+type Request = Parameters<AgentModel>[0];
+const reply = (name: string, args: unknown, ...more: unknown[]) => ({
+  calls: [...(more as { name: string; args: unknown }[]), { name, args }],
+  raw: { role: "model" },
+  tokens: 1,
+});
+const asks = (request: Request, name: string) =>
+  request.tools.some((tool) => tool.name === name);
+const dataIn = (request: Request) => {
+  const { text } = request.messages[0] as { text: string };
+  return JSON.parse(text.slice(text.lastIndexOf("\n{") + 1));
+};
+const busy = () => new AgentError("unavailable", "SECRET busy text");
+
+type Words = {
+  path?: string;
+  line?: string;
+  question?: string;
+  result?: "supported" | "contradicted" | "unsettled";
+};
+function answers(words: Words = {}) {
+  const {
+    path = "src/notes.ts",
+    line = SAVE,
+    question = "Code question",
+    result = "supported",
+  } = words;
+  return (request: Request) => {
+    if (asks(request, "submit_reading"))
+      return reply(
+        "submit_reading",
+        {
+          leads: [{ behaviour: "A note keeps its owner.", paths: [path] }],
+        },
+        { name: "read_file", args: { path } },
+      );
+    if (asks(request, "submit_questions"))
+      return reply("submit_questions", {
+        questions: ["storage", "errors", "testing"].map((topic, i) => ({
+          topic,
+          effect: "Whoever saves a note can be told apart.",
+          text: `${question} ${i + 1}?`,
+          quotes: [{ path, quote: line }],
+          facts: ["SECRETFACT each note has an owner."],
+          flow: [path],
+        })),
+      });
+    if (asks(request, "submit_plan")) {
+      const { text } = request.messages[0] as { text: string };
+      const data = dataIn(request);
+      const asked = text.match(/^\d\. /gm)!.length;
+      return reply("submit_plan", {
+        questions: Array.from({ length: asked }, (_, i) => ({
+          text: ["How do you plan work?", "What went wrong once?", "Why?"][i],
+          ...(data.resume && { quote: "notes service" }),
+        })),
+      });
+    }
+    if (asks(request, "submit_check")) {
+      const { answer } = dataIn(request);
+      return reply("submit_check", {
+        claims: [
+          {
+            text: answer,
+            result,
+            quotes: [{ path, quote: line }],
+            absent: [],
+            note: "The owner is saved.",
+          },
+        ],
+      });
+    }
+    const { answer } = dataIn(request);
+    return reply("submit_coaching", {
+      worked: [
+        { quote: answer.split(" ").slice(0, 2).join(" "), why: "Clear." },
+      ],
+      missing: ["An example."],
+    });
+  };
+}
+
+type Reply = ReturnType<typeof reply>;
+type Behaviour = (request: Request) => Reply | Promise<Reply>;
+type Options = Partial<Config> & {
+  reader?: Behaviour;
+  writer?: Behaviour;
+  download?: typeof fetchSnapshot;
+};
+
+async function setup(t: TestContext, options: Options = {}) {
+  const logs: string[] = [];
+  for (const name of ["log", "error"] as const)
+    t.mock.method(console, name, (line: string) => void logs.push(line));
+  const {
+    reader = answers(),
+    writer = answers(),
+    download,
+    ...overrides
+  } = options;
+  const store = await new JsonStore().init();
+  const time = { now: START };
+  const sent: string[] = [];
+  const downloads: string[] = [];
+  const behaviour = { reader, writer };
+  const model = (name: "reader" | "writer"): AgentModel => {
+    return async (request) => {
+      sent.push(name);
+      return behaviour[name](request);
+    };
+  };
+  const app = createApp(store, {
+    origin,
+    production: false,
+    demo: false,
+    mode: "live",
+    dailyLimit: 10,
+    globalDailyLimit: 100,
+    codeDailyLimit: 100,
+    writerDailyLimit: 16,
+    timeout: 1000,
+    clock: {
+      now: () => time.now,
+      after(ms, run) {
+        const timer = setTimeout(run, ms);
+        timer.unref();
+        return () => clearTimeout(timer);
+      },
+    },
+    interviewer: {
+      reader: { name: "reader-model", model: model("reader") },
+      writer: { name: "writer-model", model: model("writer") },
+      backup: null,
+      fetchSnapshot: async (url, given) => {
+        downloads.push(url);
+        return download ? download(url, given) : snapshotOf();
+      },
+    },
+    ...overrides,
+  });
+  const server = app.listen(0, "127.0.0.1");
+  await new Promise<void>((r) => server.once("listening", r));
+  const base =
+    "http://127.0.0.1:" + (server.address() as { port: number }).port;
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((r) => server.close(() => r()));
+  });
+
+  async function call(
+    client: Client | null,
+    path: string,
+    method = "GET",
+    body?: unknown,
+    headers: Record<string, string> = {},
+  ) {
+    const raw = Buffer.isBuffer(body);
+    const response = await fetch(base + path, {
+      method,
+      headers: {
+        Origin: origin,
+        ...(!raw && { "Content-Type": "application/json" }),
+        ...(client && {
+          Cookie: client.cookie,
+          "X-CSRF-Token": client.csrf,
+        }),
+        ...headers,
+      },
+      body:
+        body === undefined
+          ? undefined
+          : raw
+            ? new Uint8Array(body)
+            : JSON.stringify(body),
+    });
+    const text = await response.text();
+    const json = response.headers.get("content-type")?.includes("json");
+    return {
+      status: response.status,
+      headers: response.headers,
+      text,
+      data: json ? JSON.parse(text) : null,
+    };
+  }
+  type Client = { cookie: string; csrf: string; id: string };
+  let users = 0;
+  async function user(): Promise<Client> {
+    const { headers, data } = await call(null, "/api/auth/register", "POST", {
+      name: "Test Person",
+      email: `person${++users}@example.com`,
+      password: "correct-horse-123",
+    });
+    return {
+      cookie: headers.get("set-cookie")!.split(";")[0],
+      csrf: data.csrf,
+      id: data.user.id,
+    };
+  }
+  const settled = async () => {
+    await app.locals.rounds.jobs.idle();
+    await app.locals.rounds.record.idle();
+  };
+  const body = (more: object = {}) => ({
+    requestId: randomUUID(),
+    consent: true,
+    role: "Backend Engineer",
+    adult: true,
+    ...more,
+  });
+  async function get(client: Client, id: string) {
+    return (await call(client, `/api/code-rounds/${id}`)).data;
+  }
+  // Starts a round and waits for it to be prepared.
+  async function ready(client: Client, more: object = {}) {
+    const started = await call(client, "/api/code-rounds", "POST", body(more));
+    assert.ok([201, 202].includes(started.status), started.text);
+    await settled();
+    return get(client, started.data.id);
+  }
+  const send = (
+    client: Client,
+    round: { id: string; version: number },
+    action: string,
+    more: object = {},
+    headers: Record<string, string> = {},
+  ) =>
+    call(
+      client,
+      `/api/code-rounds/${round.id}/${action}`,
+      "POST",
+      {
+        requestId: randomUUID(),
+        version: round.version,
+        consent: true,
+        ...more,
+      },
+      headers,
+    );
+  const answer = (
+    client: Client,
+    round: { id: string; version: number },
+    n: number,
+    text = ANSWER,
+  ) => send(client, round, "answers", { n, answer: text });
+  const row = async (id: string) => (await store.get("code_rounds", id))!;
+  const used = async (key: string, day = DAY) =>
+    (await store.get("usage", `${key}:${day}`))?.count ?? 0;
+  const usage = async (ownerId: string, day = DAY) => ({
+    account: await used(ownerId, day),
+    codeRound: await used(`__code_round:${ownerId}`, day),
+    practice: await used("__provider_budget", day),
+    code: await used("__code_budget", day),
+    writer: await used("__writer_budget", day),
+  });
+  const counts = async () => (await store.countsBetween(DAY, DAY))[0]?.counts;
+  return {
+    app,
+    store,
+    time,
+    logs,
+    sent,
+    downloads,
+    behaviour,
+    call,
+    user,
+    body,
+    get,
+    ready,
+    send,
+    answer,
+    settled,
+    row,
+    usage,
+    counts,
+  };
+}
+
+// Waits for something that another request is doing.
+async function until(done: () => boolean) {
+  for (let i = 0; i < 400 && !done(); i++)
+    await new Promise((r) => setTimeout(r, 5));
+  assert.ok(done(), "it never happened");
+}
+
+const none = { account: 0, codeRound: 0, practice: 0, code: 0, writer: 0 };
+
+test("starting returns 202 at once with status reading", async (t) => {
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  const s = await setup(t, {
+    reader: async (request) => {
+      await held;
+      return answers()(request);
+    },
+  });
+  const u = await s.user();
+  const started = await s.call(
+    u,
+    "/api/code-rounds",
+    "POST",
+    s.body({ repo: REPO }),
+  );
+  assert.equal(started.status, 202);
+  assert.equal(started.data.status, "reading");
+  assert.deepEqual(started.data.questions, []);
+  release();
+  await s.settled();
+  const round = await s.get(u, started.data.id);
+  assert.equal(round.status, "ready");
+  assert.deepEqual(
+    round.questions.map(({ kind }: { kind: string }) => kind),
+    ["code", "code", "role"],
+  );
+  assert.equal(round.currentQuestion, 1);
+  assert.equal(round.questions[0].code[0].quote, SAVE);
+  assert.ok(round.steps.length);
+});
+
+test("the same requestId twice, at the same moment, makes one round and uses one allowance", async (t) => {
+  const s = await setup(t);
+  const u = await s.user();
+  const body = s.body({ repo: REPO });
+  const [first, second] = await Promise.all([
+    s.call(u, "/api/code-rounds", "POST", body),
+    s.call(u, "/api/code-rounds", "POST", body),
+  ]);
+  assert.deepEqual([first.status, second.status].sort(), [200, 202]);
+  assert.equal(first.data.id, second.data.id);
+  await s.settled();
+  assert.equal(
+    (await s.store.find("code_rounds", { ownerId: u.id }, 10)).length,
+    1,
+  );
+  const usage = await s.usage(u.id);
+  assert.equal(usage.codeRound, 1);
+  assert.equal(usage.code, 12);
+});
+
+test("when the round's limit is taken by the same request elsewhere, that round is returned", async (t) => {
+  const s = await setup(t);
+  const u = await s.user();
+  const body = s.body({ repo: REPO });
+  const first = await s.ready(u, body);
+  const find = s.store.find.bind(s.store);
+  let missed = false;
+  // As on a second server, which looked before the round was saved.
+  t.mock.method(s.store, "find", async (...args: Parameters<typeof find>) => {
+    if (args[0] === "code_rounds" && "createRequestId" in args[1] && !missed) {
+      missed = true;
+      return [];
+    }
+    return find(...args);
+  });
+  const again = await s.call(u, "/api/code-rounds", "POST", body);
+  assert.equal(again.status, 200);
+  assert.equal(again.data.id, first.id);
+});
+
+test("a round that can't be saved gives its requests back, unless it may be there", async (t) => {
+  const s = await setup(t);
+  const u = await s.user();
+  const insert = s.store.insert.bind(s.store);
+  const failing = t.mock.method(
+    s.store,
+    "insert",
+    async (...args: Parameters<typeof insert>) => {
+      if (args[0] === "code_rounds") throw new Error("SECRET database");
+      return insert(...args);
+    },
+  );
+  const failed = await s.call(u, "/api/code-rounds", "POST", s.body());
+  assert.equal(failed.status, 500);
+  assert.doesNotMatch(failed.text, /SECRET/);
+  assert.deepEqual(await s.usage(u.id), none);
+  // Neither the insert nor the look up says, so the requests stay counted.
+  t.mock.method(s.store, "get", async (table: string, id: string) => {
+    if (table === "code_rounds") throw new Error("down");
+    return JsonStore.prototype.get.call(s.store, table as "users", id);
+  });
+  await s.call(u, "/api/code-rounds", "POST", s.body());
+  assert.equal((await s.usage(u.id)).practice, 5);
+  failing.mock.restore();
+});
+
+test("bad input is refused and uses nothing", async (t) => {
+  const s = await setup(t);
+  const u = await s.user();
+  const bad = await s.call(
+    u,
+    "/api/code-rounds",
+    "POST",
+    s.body({ repo: "https://gitlab.com/a/b" }),
+  );
+  assert.equal(bad.status, 400);
+  assert.equal(bad.data.code, "bad_url");
+  for (const more of [
+    { adult: false },
+    { role: "ab" },
+    { job: "x".repeat(8001) },
+    { resume: "x".repeat(10001) },
+    { format: "hologram" },
+  ]) {
+    const reply = await s.call(u, "/api/code-rounds", "POST", s.body(more));
+    assert.equal(reply.status, 422);
+    assert.equal(reply.data.code, "invalid");
+  }
+  const unasked = await s.call(
+    u,
+    "/api/code-rounds",
+    "POST",
+    s.body({ consent: false }),
+  );
+  assert.equal(unasked.status, 422);
+  assert.equal(unasked.data.code, "consent");
+  assert.deepEqual(await s.usage(u.id), none);
+  assert.equal(s.sent.length, 0);
+});
+
+test("a résumé is stored without its contact details", async (t) => {
+  const s = await setup(t);
+  const u = await s.user();
+  const round = await s.ready(u, {
+    resume: `${RESUME}\nWrite to someone@example.com`,
+  });
+  assert.equal(
+    (await s.row(round.id)).input.resume,
+    `${RESUME}\nWrite to [removed]`,
+  );
+});
+
+test("another person's round is 404 on every call", async (t) => {
+  const s = await setup(t);
+  const owner = await s.user();
+  const other = await s.user();
+  const round = await s.ready(owner);
+  const base = `/api/code-rounds/${round.id}`;
+  const post = (action: string, more: object = {}) =>
+    s.send(other, round, action, more);
+  const replies = [
+    await s.call(other, base),
+    await s.call(other, `${base}/export`),
+    await s.call(other, base, "DELETE"),
+    await post("retry"),
+    await post("answers", { n: 1, answer: ANSWER }),
+    await post("reports", { n: 1, claim: 0 }),
+    await post("ratings", { n: 1, good: true, share: false }),
+    await s.call(other, `${base}/events`, "POST", {
+      id: randomUUID(),
+      type: "session_started",
+      at: new Date().toISOString(),
+    }),
+    await s.call(other, `${base}/transcribe`, "POST", Buffer.alloc(200), {
+      "Content-Type": "audio/webm",
+      "X-Interview-Version": String(round.version),
+      "X-Audio-Consent": "true",
+    }),
+  ];
+  for (const reply of replies) {
+    assert.equal(reply.status, 404, reply.text);
+    assert.equal(reply.data.code, "not_found");
+  }
+  assert.deepEqual((await s.call(other, "/api/code-rounds")).data.items, []);
+  assert.equal((await s.call(null, base)).status, 401);
+  const mine = (await s.call(owner, "/api/code-rounds")).data;
+  assert.equal(mine.items[0].id, round.id);
+  assert.equal(mine.hasMore, false);
+});
+
+test("a page is given only the named fields of a round", async (t) => {
+  const s = await setup(t);
+  const u = await s.user();
+  const round = await s.ready(u, { repo: REPO });
+  await s.answer(u, round, 1);
+  const row = await s.row(round.id);
+  const extra = { hidden: "SECRETNEW" };
+  const spread = <T extends object>(value: T) => ({ ...value, ...extra });
+  const [given] = row.answers;
+  await s.store.update("code_rounds", round.id, {}, {
+    ...extra,
+    repo: spread(row.repo!),
+    steps: row.steps.map(spread),
+    questions: row.questions.map((q) =>
+      spread({
+        ...q,
+        code: q.code && spread({ ...q.code, basis: q.code.basis.map(spread) }),
+      }),
+    ),
+    answers: [
+      spread({
+        ...given,
+        checked: spread({
+          claims: given.checked!.claims.map((claim) =>
+            spread({ ...claim, evidence: claim.evidence.map(spread) }),
+          ),
+          stronger: spread({ text: "Better.", evidence: [] }),
+        }),
+      }),
+    ],
+    ratings: [spread({ n: 1, good: true, reason: null })],
+    integrity: [
+      spread({
+        id: randomUUID(),
+        type: "window_blur" as const,
+        at: new Date().toISOString(),
+      }),
+    ],
+  } as object);
+  const { text } = await s.call(u, `/api/code-rounds/${round.id}`);
+  assert.doesNotMatch(
+    text,
+    /SECRET|leads|ledger|facts|flow|reserved|ownerId|jobId|codeQuestions/,
+  );
+});
+
+test("a code answer gets claims, a role or résumé answer gets coaching, never both", async (t) => {
+  const s = await setup(t);
+  const u = await s.user();
+  let round = await s.ready(u, { repo: REPO, resume: RESUME });
+  for (const n of [1, 2, 3]) {
+    const reply = await s.answer(u, round, n);
+    assert.equal(reply.status, 200, reply.text);
+    round = reply.data;
+  }
+  const [resume, code, connect] = round.answers;
+  assert.equal(resume.checked, null);
+  assert.deepEqual(resume.coaching.missing, ["An example."]);
+  for (const answer of [code, connect]) {
+    assert.equal(answer.coaching, null);
+    assert.equal(answer.checked.claims[0].result, "supported");
+    assert.equal(answer.checked.claims[0].id, 0);
+    assert.equal(answer.checked.claims[0].evidence[0].path, "src/notes.ts");
+  }
+});
+
+test("a connecting answer never returns contradicted, even when the model says so", async (t) => {
+  const s = await setup(t, { reader: answers({ result: "contradicted" }) });
+  const u = await s.user();
+  let round = await s.ready(u, { repo: REPO, resume: RESUME });
+  for (const n of [1, 2, 3]) round = (await s.answer(u, round, n)).data;
+  assert.equal(round.answers[1].checked.claims[0].result, "contradicted");
+  assert.equal(round.answers[2].checked.claims[0].result, "unsettled");
+});
+
+test("answers go in order, and answering twice with an old version is 409", async (t) => {
+  const s = await setup(t);
+  const u = await s.user();
+  const round = await s.ready(u);
+  const early = await s.answer(u, round, 2);
+  assert.equal(early.status, 409);
+  assert.equal(early.data.code, "out_of_order");
+  const body = { n: 1, answer: ANSWER, requestId: randomUUID() };
+  const first = await s.send(u, round, "answers", body);
+  assert.equal(first.status, 200);
+  const sent = s.sent.length;
+  // The same request again is only read back.
+  const replay = await s.send(u, round, "answers", body);
+  assert.equal(replay.status, 200);
+  assert.equal(replay.data.answers.length, 1);
+  const old = await s.answer(u, round, 2);
+  assert.equal(old.status, 409);
+  assert.equal(old.data.code, "changed");
+  const short = await s.answer(u, first.data, 2, "Too short");
+  assert.equal(short.status, 422);
+  assert.equal(s.sent.length, sent);
+});
+
+test("only one answer to a round is checked at a time", async (t) => {
+  const s = await setup(t);
+  const u = await s.user();
+  const round = await s.ready(u);
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  s.behaviour.reader = async (request) => {
+    await held;
+    return answers()(request);
+  };
+  const first = s.answer(u, round, 1);
+  await until(() => !(s.sent.length < 2));
+  const second = await s.answer(u, round, 1);
+  assert.equal(second.status, 409);
+  assert.equal(second.data.code, "busy");
+  const removal = await s.call(u, `/api/code-rounds/${round.id}`, "DELETE");
+  assert.equal(removal.status, 409);
+  release();
+  assert.equal((await first).status, 200);
+});
+
+test("when the AI fails, the answer isn't saved and the round can be answered again", async (t) => {
+  const s = await setup(t);
+  const u = await s.user();
+  const round = await s.ready(u, { repo: REPO });
+  const prepared = await s.row(round.id);
+  s.behaviour.reader = () => {
+    throw busy();
+  };
+  const failed = await s.answer(u, round, 1);
+  assert.equal(failed.status, 503);
+  assert.equal(failed.data.code, "ai_busy");
+  assert.doesNotMatch(failed.text, /SECRET/);
+  const after = await s.row(round.id);
+  assert.equal(after.answers.length, 0);
+  // Counted for the day, and not one of the round's 12.
+  assert.equal(after.reserved.sent, prepared.reserved.sent + 1);
+  assert.equal(after.requestsUsed, prepared.requestsUsed);
+
+  s.behaviour.reader = () => {
+    throw new AgentError("quota", "SECRET quota text");
+  };
+  const quota = await s.answer(u, await s.get(u, round.id), 1);
+  assert.equal(quota.status, 503);
+  assert.equal(quota.data.code, "ai_quota");
+
+  s.behaviour.reader = answers();
+  const good = await s.answer(u, await s.get(u, round.id), 1);
+  assert.equal(good.status, 200);
+  assert.equal(good.data.answers.length, 1);
+});
+
+test("a round with few requests left uses what there is, then says there are none", async (t) => {
+  const s = await setup(t);
+  const u = await s.user();
+  const round = await s.ready(u, { repo: REPO });
+  await s.store.update("code_rounds", round.id, {}, { requestsUsed: 11 });
+  s.behaviour.reader = (request) => {
+    // With one request left, it must submit.
+    assert.equal(request.mustCall, "submit_check");
+    return answers()(request);
+  };
+  const first = await s.answer(u, round, 1);
+  assert.equal(first.status, 200, first.text);
+  assert.equal((await s.row(round.id)).requestsUsed, 12);
+  const sent = s.sent.length;
+  const none = await s.answer(u, first.data, 2);
+  assert.equal(none.status, 409);
+  assert.equal(none.data.code, "no_requests");
+  assert.equal(s.sent.length, sent);
+  assert.equal((await s.row(round.id)).answers.length, 1);
+});
+
+test("an answer never takes the request a later question needs", async (t) => {
+  const s = await setup(t);
+  const u = await s.user();
+  const round = await s.ready(u, { repo: REPO });
+  await s.store.update("code_rounds", round.id, {}, { requestsUsed: 9 });
+  let first = true;
+  s.behaviour.reader = (request) => {
+    if (first) assert.equal(request.mustCall, "submit_check");
+    first = false;
+    return answers()(request);
+  };
+  assert.equal((await s.answer(u, round, 1)).status, 200);
+});
+
+test("after midnight an answer sets aside the new day's requests first", async (t) => {
+  const s = await setup(t);
+  const u = await s.user();
+  const round = await s.ready(u, { repo: REPO });
+  s.time.now += 86_400_000;
+  const next = "2026-10-05";
+  const reply = await s.answer(u, round, 1);
+  assert.equal(reply.status, 200, reply.text);
+  const { reserved } = await s.row(round.id);
+  assert.equal(reserved.day, next);
+  assert.equal(reserved.sent, 1);
+  assert.equal(reserved.amount, 9);
+  assert.equal((await s.usage(u.id, next)).code, 9);
+  // Only what was sent stays counted on the old day.
+  assert.equal((await s.usage(u.id)).code, 2);
+});
+
+test("the third answer completes the round and gives back unsent requests", async (t) => {
+  const s = await setup(t);
+  const u = await s.user();
+  let round = await s.ready(u, { repo: REPO });
+  for (const n of [1, 2, 3]) round = (await s.answer(u, round, n)).data;
+  assert.equal(round.status, "completed");
+  assert.equal(round.currentQuestion, null);
+  const { reserved, requestsUsed } = await s.row(round.id);
+  assert.equal(reserved.amount, reserved.sent);
+  assert.equal(reserved.writerAmount, reserved.writerSent);
+  assert.equal(requestsUsed, 6);
+  const usage = await s.usage(u.id);
+  assert.equal(usage.code, 5);
+  assert.equal(usage.writer, 1);
+  const late = await s.answer(u, round, 3);
+  assert.equal(late.status, 409);
+  assert.equal(late.data.code, "complete");
+  await s.settled();
+  assert.equal((await s.counts())["rounds:completed"], 1);
+});
+
+test("a repo that can't be fetched again fails the answer and saves nothing", async (t) => {
+  let gone = false;
+  const s = await setup(t, {
+    download: async () => {
+      if (gone) throw new RepoError("not_found", "SECRET not found");
+      return snapshotOf();
+    },
+  });
+  const u = await s.user();
+  const round = await s.ready(u, { repo: REPO });
+  await s.store.remove("repo_snapshots", round.id, {});
+  gone = true;
+  const reply = await s.answer(u, round, 1);
+  assert.equal(reply.status, 502);
+  assert.equal(reply.data.code, "repo_unavailable");
+  assert.doesNotMatch(reply.text, /SECRET/);
+  gone = false;
+  const again = await s.answer(u, await s.get(u, round.id), 1);
+  assert.equal(again.status, 200);
+  // The same commit.
+  assert.equal(s.downloads.at(-1), `${REPO}/tree/${SHA}`);
+});
+
+test("a simulation answer needs full screen, the camera and the microphone", async (t) => {
+  const s = await setup(t);
+  const u = await s.user();
+  const round = await s.ready(u, { format: "simulation" });
+  assert.equal((await s.answer(u, round, 1)).data.code, "environment");
+  const reply = await s.send(u, round, "answers", {
+    n: 1,
+    answer: ANSWER,
+    environment: { fullscreen: true, camera: true, microphone: true },
+  });
+  assert.equal(reply.status, 200);
+  const event = {
+    id: randomUUID(),
+    type: "fullscreen_exit",
+    at: new Date().toISOString(),
+  };
+  const path = `/api/code-rounds/${round.id}/events`;
+  for (let i = 0; i < 2; i++)
+    assert.equal((await s.call(u, path, "POST", event)).status, 200);
+  const saved = await s.get(u, round.id);
+  assert.deepEqual(saved.integrity, [event]);
+  assert.equal(saved.version, reply.data.version);
+  const text = await s.ready(u);
+  const refused = await s.call(
+    u,
+    `/api/code-rounds/${text.id}/events`,
+    "POST",
+    event,
+  );
+  assert.equal(refused.status, 422);
+});
+
+test("a reported verdict is left out of the review and the export", async (t) => {
+  const s = await setup(t);
+  const u = await s.user();
+  const round = await s.ready(u, { repo: REPO });
+  const answered = (await s.answer(u, round, 1)).data;
+  const before = await s.call(u, `/api/code-rounds/${round.id}/export`);
+  assert.match(before.text, /The owner is saved/);
+  const reserved = (await s.row(round.id)).reserved;
+  const reported = await s.send(u, answered, "reports", { n: 1, claim: 0 });
+  assert.equal(reported.status, 200);
+  assert.deepEqual(reported.data.answers[0].checked.claims, []);
+  const after = await s.call(u, `/api/code-rounds/${round.id}/export`);
+  assert.doesNotMatch(after.text, /The owner is saved/);
+  assert.deepEqual((await s.row(round.id)).reserved, reserved);
+  // Twice is once.
+  assert.equal(
+    (await s.send(u, answered, "reports", { n: 1, claim: 0 })).status,
+    200,
+  );
+  assert.equal((await s.row(round.id)).reports.length, 1);
+  const missing = await s.send(u, reported.data, "reports", {
+    n: 1,
+    claim: 1,
+  });
+  assert.equal(missing.status, 404);
+  await s.settled();
+  assert.equal((await s.counts()).reports, 1);
+});
+
+test("a rating can be changed, and is counted once", async (t) => {
+  const s = await setup(t);
+  const u = await s.user();
+  const round = await s.ready(u);
+  const good = await s.send(u, round, "ratings", {
+    n: 1,
+    good: true,
+    share: false,
+  });
+  assert.equal(good.status, 200);
+  const bad = await s.send(u, good.data, "ratings", {
+    n: 1,
+    good: false,
+    reason: "too easy",
+    share: false,
+  });
+  assert.deepEqual(bad.data.ratings, [
+    { n: 1, good: false, reason: "too easy" },
+  ]);
+  const shared = await s.send(u, bad.data, "ratings", {
+    n: 1,
+    good: true,
+    share: true,
+  });
+  assert.equal(shared.status, 422);
+  await s.settled();
+  const counts = await s.counts();
+  assert.equal(counts["ratings:role:good"], 0);
+  assert.equal(counts["ratings:role:bad"], 1);
+  assert.equal(counts["ratings:reason:too easy"], 1);
+});
+
+for (const [name, headers] of [
+  ["a blocked", { "x-lab-proxy-secret": "s3", "x-lab-country": "DE" }],
+  ["an unknown", { "x-lab-proxy-secret": "s3" }],
+] as const)
+  test(`a visitor from ${name} country gets a no-AI round`, async (t) => {
+    const s = await setup(t, { production: true, proxySecret: "s3" });
+    // Production cookies are only sent over HTTPS, which the test ignores.
+    const u = await s.user();
+    const started = await s.call(
+      u,
+      "/api/code-rounds",
+      "POST",
+      s.body({ repo: REPO, resume: RESUME, consent: false }),
+      headers,
+    );
+    assert.equal(started.status, 201, started.text);
+    const round = started.data;
+    assert.equal(round.mode, "demo");
+    assert.equal(round.status, "ready");
+    assert.match(round.questions[0].text, /Backend Engineer role/);
+    const reply = await s.send(
+      u,
+      round,
+      "answers",
+      {
+        n: 1,
+        consent: false,
+        answer:
+          "I would measure it first, because guessing is a risk. " +
+          "Then I would test the fix and watch it for a week to verify that it holds up well under load for everyone who uses it each day.",
+      },
+      headers,
+    );
+    assert.equal(reply.status, 200, reply.text);
+    const [given] = reply.data.answers;
+    assert.equal(given.checked, null);
+    assert.equal(given.coaching.stronger, null);
+    assert.ok(given.coaching.worked[0].quote);
+    assert.ok(given.coaching.missing.length);
+    await s.settled();
+    assert.equal(s.sent.length, 0);
+    assert.equal(s.downloads.length, 0);
+    assert.deepEqual(await s.usage(u.id), none);
+    const row = await s.row(round.id);
+    assert.deepEqual([row.reserved.amount, row.reserved.writerAmount], [0, 0]);
+  });
+
+test("a live round is not answered from a blocked country", async (t) => {
+  const s = await setup(t, { proxySecret: "s3" });
+  const u = await s.user();
+  const round = await s.ready(u);
+  const sent = s.sent.length;
+  const reply = await s.send(
+    u,
+    round,
+    "answers",
+    { n: 1, answer: ANSWER },
+    { "x-lab-proxy-secret": "s3", "x-lab-country": "GB" },
+  );
+  assert.equal(reply.status, 451);
+  assert.equal(reply.data.code, "region");
+  assert.equal(s.sent.length, sent);
+});
+
+test("a spoken answer uses one more request from the same share as its round", async (t) => {
+  let fail = false;
+  const s = await setup(t, {
+    transcribe: async () => {
+      if (fail) throw new Error("SECRET audio");
+      return { transcript: "I saved the owner.", tokens: 3 };
+    },
+  });
+  const u = await s.user();
+  const speak = (
+    round: { id: string; version: number },
+    headers: Record<string, string> = {},
+  ) =>
+    s.call(
+      u,
+      `/api/code-rounds/${round.id}/transcribe`,
+      "POST",
+      Buffer.alloc(200),
+      {
+        "Content-Type": "audio/webm",
+        "X-Interview-Version": String(round.version),
+        "X-Audio-Consent": "true",
+        ...headers,
+      },
+    );
+  for (const repo of [REPO, ""]) {
+    const round = await s.ready(u, { repo });
+    const before = await s.row(round.id);
+    const usage = await s.usage(u.id);
+    const reply = await speak(round);
+    assert.equal(reply.status, 200, reply.text);
+    assert.equal(reply.data.transcript, "I saved the owner.");
+    const after = await s.row(round.id);
+    assert.equal(reply.data.version, after.version);
+    assert.equal(after.reserved.sent, before.reserved.sent + 1);
+    assert.equal(after.requestsUsed, before.requestsUsed);
+    assert.deepEqual(await s.usage(u.id), {
+      ...usage,
+      ...(repo
+        ? { code: usage.code + 1 }
+        : { account: usage.account + 1, practice: usage.practice + 1 }),
+    });
+    assert.equal((await speak(round)).status, 409);
+    assert.equal(
+      (await speak(reply.data.version && after, { "X-Audio-Consent": "no" }))
+        .status,
+      422,
+    );
+    fail = true;
+    const failed = await speak(after);
+    assert.equal(failed.status, 502);
+    assert.doesNotMatch(failed.text, /SECRET/);
+    fail = false;
+  }
+});
+
+test("limits answer 429 with which limit and when it resets", async (t) => {
+  const resetsAt = "2026-10-05T00:00:00.000Z";
+  for (const [options, limit, repo] of [
+    [{ codeDailyLimit: 0 }, "site", REPO],
+    [{ writerDailyLimit: 0 }, "writer", REPO],
+    [{ dailyLimit: 4 }, "account", ""],
+    [{ globalDailyLimit: 0 }, "site", ""],
+  ] as const) {
+    const s = await setup(t, options);
+    const u = await s.user();
+    const reply = await s.call(u, "/api/code-rounds", "POST", s.body({ repo }));
+    assert.equal(reply.status, 429);
+    assert.deepEqual(
+      [reply.data.code, reply.data.limit, reply.data.resetsAt],
+      ["limit", limit, resetsAt],
+    );
+    assert.equal(s.sent.length, 0);
+  }
+  const s = await setup(t, {
+    codeDailyLimit: 12,
+    transcribe: async () => ({ transcript: "Hello there.", tokens: 1 }),
+  });
+  const u = await s.user();
+  const round = await s.ready(u, { repo: REPO });
+  const reply = await s.call(
+    u,
+    `/api/code-rounds/${round.id}/transcribe`,
+    "POST",
+    Buffer.alloc(200),
+    {
+      "Content-Type": "audio/webm",
+      "X-Interview-Version": String(round.version),
+      "X-Audio-Consent": "true",
+    },
+  );
+  assert.equal(reply.status, 429);
+  assert.equal(reply.data.limit, "site");
+});
+
+test("a stopped round can be retried, three times at most, and not for a final reason", async (t) => {
+  const s = await setup(t, {
+    reader: () => {
+      throw busy();
+    },
+  });
+  const u = await s.user();
+  let round = await s.ready(u);
+  assert.equal(round.status, "stopped");
+  assert.equal(round.stopReason, "ai_busy");
+  for (let i = 0; i < 3; i++) {
+    const reply = await s.send(u, round, "retry");
+    assert.equal(reply.status, 202, reply.text);
+    await s.settled();
+    round = await s.get(u, round.id);
+    assert.equal(round.retries, i + 1);
+  }
+  const more = await s.send(u, round, "retry");
+  assert.equal(more.status, 409);
+  assert.equal(more.data.code, "retry_limit");
+
+  await s.store.update(
+    "code_rounds",
+    round.id,
+    {},
+    {
+      retries: [],
+      stopReason: "too_big",
+    },
+  );
+  const final = await s.send(u, round, "retry");
+  assert.equal(final.status, 409);
+  assert.equal(final.data.code, "cannot_retry");
+  assert.match(final.data.error, /too big/);
+
+  s.behaviour.reader = answers();
+  await s.store.update("code_rounds", round.id, {}, { stopReason: "error" });
+  const good = await s.send(u, round, "retry");
+  assert.equal(good.status, 202);
+  await s.settled();
+  const done = await s.get(u, round.id);
+  assert.equal(done.status, "ready");
+  const again = await s.send(u, done, "retry");
+  assert.equal(again.status, 409);
+  assert.equal(again.data.code, "not_stopped");
+});
+
+test("a retry whose last job has not ended is 409 and is not counted", async (t) => {
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  const s = await setup(t, {
+    reader: async (request) => {
+      await held;
+      return answers()(request);
+    },
+  });
+  const u = await s.user();
+  const { data } = await s.call(u, "/api/code-rounds", "POST", s.body());
+  await until(() => !!s.sent.length);
+  // No beat for longer than a live job would leave.
+  s.time.now += 91_000;
+  const stale = await s.get(u, data.id);
+  assert.equal(stale.status, "stopped");
+  assert.equal(stale.stopReason, "interrupted");
+  const reply = await s.send(u, stale, "retry");
+  assert.equal(reply.status, 409);
+  assert.equal(reply.data.code, "busy");
+  assert.deepEqual((await s.row(data.id)).retries ?? [], []);
+  release();
+  await s.settled();
+});
+
+test("deleting a round gives back what it never sent and leaves no text", async (t) => {
+  const s = await setup(t);
+  const u = await s.user();
+  const round = await s.ready(u, { repo: REPO });
+  assert.ok(await s.store.get("repo_snapshots", round.id));
+  const reply = await s.call(u, `/api/code-rounds/${round.id}`, "DELETE");
+  assert.equal(reply.status, 200);
+  assert.equal(await s.store.get("code_rounds", round.id), null);
+  assert.equal(await s.store.get("repo_snapshots", round.id), null);
+  assert.equal((await s.usage(u.id)).code, 2);
+});
+
+test("a round deleted while it is prepared sends nothing more", async (t) => {
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  const s = await setup(t, {
+    reader: async (request) => {
+      await held;
+      return answers()(request);
+    },
+  });
+  const u = await s.user();
+  const { data } = await s.call(
+    u,
+    "/api/code-rounds",
+    "POST",
+    s.body({ repo: REPO }),
+  );
+  await until(() => !!s.sent.length);
+  const reply = await s.call(u, `/api/code-rounds/${data.id}`, "DELETE");
+  assert.equal(reply.status, 200, reply.text);
+  release();
+  await s.settled();
+  assert.equal(s.sent.length, 1);
+  assert.equal(await s.store.get("code_rounds", data.id), null);
+  assert.equal(await s.store.get("repo_snapshots", data.id), null);
+  const usage = await s.usage(u.id);
+  assert.deepEqual([usage.code, usage.writer], [1, 0]);
+});
+
+test("an account keeps at most 50 rounds", async (t) => {
+  const s = await setup(t, { mode: "demo", interviewer: undefined });
+  const u = await s.user();
+  for (let i = 0; i < 50; i++)
+    assert.equal(
+      (await s.call(u, "/api/code-rounds", "POST", s.body())).status,
+      201,
+    );
+  const reply = await s.call(u, "/api/code-rounds", "POST", s.body());
+  assert.equal(reply.status, 409);
+  assert.equal(reply.data.code, "too_many");
+});
+
+test("without a model for live rounds, nothing is reserved", async (t) => {
+  const s = await setup(t, { interviewer: undefined });
+  const u = await s.user();
+  const reply = await s.call(u, "/api/code-rounds", "POST", s.body());
+  assert.equal(reply.status, 503);
+  assert.equal(reply.data.code, "ai_unavailable");
+  assert.deepEqual(await s.usage(u.id), none);
+});
+
+test("counts say what happened, and a failing count never fails a round", async (t) => {
+  const s = await setup(t);
+  const u = await s.user();
+  const round = await s.ready(u, { repo: REPO });
+  s.time.now += 500;
+  await s.answer(u, round, 1);
+  await s.settled();
+  const counts = await s.counts();
+  assert.equal(counts["rounds:started"], 1);
+  assert.equal(counts["rounds:ready"], 1);
+  assert.equal(counts["claims:supported"], 1);
+  assert.equal(counts["requests:reader-model"], 3);
+  assert.equal(counts["requests:writer-model"], 1);
+  assert.equal(counts.first_questions, 1);
+  assert.equal(counts["steps:answer:ok"], 1);
+  assert.ok("ms:first_question" in counts && "ms:answer" in counts);
+
+  t.mock.method(s.store, "addCounts", () => {
+    throw new Error("down");
+  });
+  const second = await s.answer(u, await s.get(u, round.id), 2);
+  assert.equal(second.status, 200);
+  await s.settled();
+});
+
+test("nothing logged or counted contains the résumé, answer, question, file or repo name", async (t) => {
+  const words = {
+    path: "src/zebrafile.ts",
+    line: "const zebraline = owner + text;",
+    question: "Zebraquestion",
+  };
+  const s = await setup(t, {
+    reader: answers(words),
+    writer: answers(words),
+    download: async () => snapshotOf(words.path, words.line),
+    transcribe: async () => ({ transcript: "Zebraspoken words", tokens: 1 }),
+  });
+  const u = await s.user();
+  let round = await s.ready(u, {
+    role: "Zebrarole engineer",
+    job: "Zebrajob work",
+    resume: "Zebraresume built a notes service.",
+    repo: "https://github.com/zebraowner/zebrarepo",
+  });
+  const said = "Zebraanswer keeps the owner of each note.";
+  s.behaviour.reader = () => {
+    throw new Error("Zebraerror from the model");
+  };
+  await s.answer(u, round, 1, said);
+  s.behaviour.reader = answers(words);
+  round = await s.get(u, round.id);
+  for (const n of [1, 2, 3]) {
+    const reply = await s.answer(u, round, n, said);
+    assert.equal(reply.status, 200, reply.text);
+    round = reply.data;
+  }
+  await s.send(u, round, "reports", { n: 2, claim: 0 });
+  await s.call(u, `/api/code-rounds/${round.id}/export`);
+  await s.call(u, `/api/code-rounds/${round.id}`, "DELETE");
+  await s.settled();
+  const seen = s.logs.join("\n") + JSON.stringify(await s.counts());
+  assert.match(seen, /rounds:completed/);
+  assert.doesNotMatch(seen, /zebra/i);
+});
+
+test("export escapes Markdown and HTML from the repo and the answer", async (t) => {
+  const line = 'const x = "```\n<img src=x onerror=alert(1)>";'.split("\n")[1];
+  const words = { line: `\`\`\` <img src=x> ${line}` };
+  const s = await setup(t, {
+    reader: answers(words),
+    writer: answers(words),
+    download: async () => snapshotOf("src/notes.ts", words.line),
+  });
+  const u = await s.user();
+  const round = await s.ready(u, {
+    role: "<script>alert(1)</script> [x](http://evil.test)",
+    repo: REPO,
+  });
+  const reply = await s.answer(
+    u,
+    round,
+    1,
+    "<b>bold</b> **and** [a link](javascript:alert(1))\n\n    # not a heading",
+  );
+  assert.equal(reply.status, 200, reply.text);
+  const file = await s.call(u, `/api/code-rounds/${round.id}/export`);
+  assert.equal(file.status, 200);
+  assert.equal(
+    file.headers.get("content-disposition"),
+    'attachment; filename="Interview_Lab_Review.md"',
+  );
+  assert.match(file.headers.get("content-type")!, /^text\/markdown/);
+  // Code sits in a fence longer than any run of backticks inside it.
+  assert.ok(file.text.includes(words.line));
+  const prose = file.text.replace(/^(`{3,})\n[\s\S]*?\n\1$/gm, "");
+  assert.doesNotMatch(prose, /<|\]\(|\*\*and|^ {4}|^# not|http:/m);
+  assert.match(prose, /&lt;script&gt;/);
+});
+
+test("an answer is not added to a round that was answered while it was checked", async (t) => {
+  const s = await setup(t);
+  const u = await s.user();
+  const round = await s.ready(u);
+  s.behaviour.reader = async (request) => {
+    // As on a second server.
+    const row = await s.row(round.id);
+    await s.store.update(
+      "code_rounds",
+      round.id,
+      {},
+      {
+        version: row.version + 1,
+        answers: [
+          {
+            n: 1,
+            requestId: randomUUID(),
+            answer: ANSWER,
+            checked: null,
+            coaching: null,
+            at: new Date().toISOString(),
+          },
+        ],
+      },
+    );
+    return answers()(request);
+  };
+  const reply = await s.answer(u, round, 1);
+  assert.equal(reply.status, 409);
+  assert.equal(reply.data.code, "changed");
+  assert.equal((await s.row(round.id)).answers.length, 1);
+});
+
+test("only a checked answer's time is added up", async (t) => {
+  const s = await setup(t);
+  const u = await s.user();
+  const round = await s.ready(u);
+  s.behaviour.reader = () => {
+    s.time.now += 700;
+    throw busy();
+  };
+  await s.answer(u, round, 1);
+  await s.settled();
+  assert.equal((await s.counts())["steps:answer:ai_busy"], 1);
+  assert.equal((await s.counts())["ms:answer"], undefined);
+});
+
+test("live rounds get Gemini's models, and none where no job could carry on", () => {
+  const env = { AI_PROVIDER: "gemini", GEMINI_API_KEY: "test-key" };
+  const given = interviewerFrom(env, 1000, false)!;
+  assert.equal(given.reader.name, "gemini-3.5-flash-lite");
+  assert.equal(given.writer.name, "gemini-3.8-flash");
+  assert.equal(given.backup, null);
+  const backed = interviewerFrom(
+    { ...env, WRITER_BACKUP: "true" },
+    1000,
+    false,
+  )!;
+  assert.equal(backed.backup, backed.reader);
+  // A function stops once it has replied.
+  assert.equal(interviewerFrom(env, 1000, true), undefined);
+  assert.equal(
+    interviewerFrom({ AI_PROVIDER: "openai" }, 1000, false),
+    undefined,
+  );
+});

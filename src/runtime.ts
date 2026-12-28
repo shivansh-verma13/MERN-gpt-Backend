@@ -7,6 +7,7 @@ import {
   geminiTranscriber,
   openAIInterviewProvider,
 } from "./interview-provider.js";
+import { geminiAgent, WRITER } from "./code/gemini-agent.js";
 
 export function limitsFrom(env: NodeJS.ProcessEnv) {
   const share = (value: string | undefined, fallback: number) =>
@@ -28,6 +29,32 @@ export function limitsFrom(env: NodeJS.ProcessEnv) {
     writerDailyLimit: newShare(env.AI_WRITER_DAILY_LIMIT, 16),
     writerBackup: env.WRITER_BACKUP === "true",
     githubToken: env.GITHUB_TOKEN?.trim() || undefined,
+  };
+}
+
+// What runs live practice rounds. A round is prepared after its reply is sent,
+// so there is none where a function stops at the reply.
+export function interviewerFrom(
+  env: NodeJS.ProcessEnv,
+  timeout: number,
+  serverless: boolean,
+) {
+  const key = env.GEMINI_API_KEY;
+  if (serverless || env.AI_PROVIDER !== "gemini" || !key) return undefined;
+  const readerName = env.GEMINI_MODEL ?? "gemini-3.5-flash-lite";
+  const writerName = env.GEMINI_WRITER_MODEL || WRITER.model;
+  const reader = {
+    name: readerName,
+    model: geminiAgent(key, readerName, timeout),
+  };
+  const writer = {
+    name: writerName,
+    model: geminiAgent(key, writerName, WRITER.timeout, WRITER.settings),
+  };
+  return {
+    reader,
+    writer,
+    backup: limitsFrom(env).writerBackup ? reader : null,
   };
 }
 
@@ -90,6 +117,7 @@ export async function initializeRuntime(serverless = false) {
     ),
     timeout,
     proxySecret,
+    interviewer: interviewerFrom(process.env, timeout, serverless),
     provider:
       provider === "gemini"
         ? "Gemini"

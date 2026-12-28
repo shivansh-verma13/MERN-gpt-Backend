@@ -1,0 +1,311 @@
+import type { Response } from "express";
+import { HttpError, type Config } from "../app.js";
+import { AgentError, Budget } from "../code/agent.js";
+import {
+  checkAnswer,
+  type CheckedAnswer,
+  type Round,
+} from "../code/interviewer.js";
+import { RepoError } from "../code/types.js";
+import { demoReview } from "../interview.js";
+import type { Store } from "../types.js";
+import type { createAllowance } from "./allowance.js";
+import { checkClaim } from "./claims.js";
+import { coachAnswer } from "./coach.js";
+import type { Recorder } from "./record.js";
+import type { Clock, createRepos } from "./repos.js";
+import {
+  countSend,
+  metered,
+  setAside,
+  Stop,
+  Superseded,
+  type Share,
+} from "./sending.js";
+import type { CodeRound, Coaching, Kind } from "./types.js";
+
+// The most requests an answer of each kind may use.
+const MOST: Record<Kind, number> = { code: 2, connect: 3, resume: 1, role: 1 };
+const ATTEMPTS = 5;
+
+export const changed = () =>
+  new HttpError(409, "This round changed. Reload and try again.", "changed");
+
+export function limitReached(
+  limit: "account" | "site" | "writer",
+  now: number,
+) {
+  const what = {
+    account: "You have used your AI practice for today.",
+    site: "Today's shared AI requests are used up.",
+    writer: "Today's shared AI requests for writing questions are used up.",
+  }[limit];
+  const midnight = new Date(now);
+  midnight.setUTCHours(24, 0, 0, 0);
+  return new HttpError(429, `${what} Try again after the reset.`, "limit", {
+    limit,
+    resetsAt: midnight.toISOString(),
+  });
+}
+
+// Feedback without AI, from the same simple rubric as the older practice.
+export function plainCoaching(answer: string): Coaching {
+  const { evidence, improvements } = demoReview(answer, false);
+  return {
+    worked: evidence.map(({ quote, observation }) => ({
+      quote,
+      why: observation,
+    })),
+    missing: improvements,
+    stronger: null,
+  };
+}
+
+// Every message is our own: none of an error's words are passed on.
+function replyFor(error: unknown, aborted: boolean, now: number) {
+  if (error instanceof HttpError) return error;
+  const lost = "Your answer was not saved.";
+  if (error instanceof Superseded) return changed();
+  if (error instanceof Stop && error.reason.endsWith("_limit")) {
+    const limit = error.reason.slice(0, -"_limit".length);
+    return limitReached(limit as "account" | "site" | "writer", now);
+  }
+  if (aborted)
+    return new HttpError(504, `The check took too long. ${lost}`, "timeout");
+  if (error instanceof RepoError || error instanceof Stop)
+    return new HttpError(
+      502,
+      `The repo could not be read again just now. ${lost}`,
+      "repo_unavailable",
+    );
+  const [status, message, code] =
+    error instanceof AgentError
+      ? {
+          unavailable: [503, "The AI is busy just now.", "ai_busy"] as const,
+          quota: [503, "The AI's limit has been reached.", "ai_quota"] as const,
+          invalid_output: [
+            502,
+            "The AI could not give usable feedback.",
+            "ai_unusable",
+          ] as const,
+          budget: [
+            409,
+            "This round has no AI requests left.",
+            "no_requests",
+          ] as const,
+        }[error.code]
+      : ([502, "The answer could not be checked.", "ai_failed"] as const);
+  return new HttpError(status, `${message} ${lost}`, code);
+}
+
+export function createAnswering({
+  store,
+  config,
+  allowance,
+  repos,
+  record,
+  clock,
+}: {
+  store: Store;
+  config: Config;
+  allowance: ReturnType<typeof createAllowance>;
+  repos: ReturnType<typeof createRepos>;
+  record: Recorder;
+  clock: Clock;
+}) {
+  const today = () => new Date(clock.now()).toISOString().slice(0, 10);
+
+  // Saves over the latest copy only, and keeps `row` up to date.
+  async function tryWrite(row: CodeRound, patch: Partial<CodeRound>) {
+    const changes = {
+      ...structuredClone(patch),
+      updatedAt: new Date(clock.now()).toISOString(),
+      version: row.version + 1,
+    };
+    const { id, ownerId, version } = row;
+    if (await store.update("code_rounds", id, { ownerId, version }, changes)) {
+      Object.assign(row, changes);
+      return true;
+    }
+    const latest = await store.get("code_rounds", id);
+    if (!latest) throw new Superseded();
+    Object.assign(row, latest);
+    return false;
+  }
+  async function write(row: CodeRound, patch: () => Partial<CodeRound>) {
+    for (let attempt = 0; attempt < ATTEMPTS; attempt++)
+      if (await tryWrite(row, patch())) return;
+    throw changed();
+  }
+
+  // A spoken answer takes one more from the same share as its round. It is not
+  // one of the round's 12.
+  async function countSpoken(row: CodeRound, signal: AbortSignal) {
+    const more = () =>
+      setAside(
+        allowance,
+        row,
+        today(),
+        // One more than what is left.
+        {
+          main:
+            (row.reserved.day === today()
+              ? row.reserved.amount - row.reserved.sent
+              : 0) + 1,
+          writer: 0,
+        },
+        false,
+      );
+    const open = () => {
+      if (row.status !== "ready") throw new Superseded();
+    };
+    open();
+    try {
+      await more();
+      await countSend({
+        share: "main",
+        row,
+        signal,
+        check: open,
+        short: (left, { day }) => day !== today() || left <= 0,
+        reserve: more,
+        state: () => ({}),
+        write: (patch) => tryWrite(row, patch),
+        drop: () => new Superseded(),
+      });
+    } catch (error) {
+      throw replyFor(error, signal.aborted, clock.now());
+    }
+    record.count("requests:transcribe");
+  }
+
+  // Checks or coaches the answer to question `n` of a ready round.
+  async function check(
+    res: Response,
+    row: CodeRound,
+    n: number,
+    answer: string,
+  ): Promise<{ checked: CheckedAnswer | null; coaching: Coaching | null }> {
+    const models = config.interviewer;
+    if (!models)
+      throw new HttpError(
+        503,
+        "Live AI practice is unavailable just now.",
+        "ai_unavailable",
+      );
+    const question = row.questions[n - 1];
+    const limit = row.repo ? 12 : 5;
+    const left = limit - row.requestsUsed;
+    // Each later question keeps a request of its own.
+    const later = row.questions.length - n;
+    const room = Math.min(MOST[question.kind], left, Math.max(left - later, 1));
+    if (room <= 0)
+      throw new HttpError(
+        409,
+        "This round has no AI requests left, so this answer can't be checked.",
+        "no_requests",
+      );
+
+    const budget = new Budget(row.requestsUsed + room);
+    budget.used = row.requestsUsed;
+    const spare = { left: row.spareLeft };
+    const ledger = structuredClone(row.ledger);
+    const state = () => ({
+      requestsUsed: budget.used,
+      spareLeft: spare.left,
+      ledger,
+    });
+
+    const controller = new AbortController();
+    const { signal } = controller;
+    const closed = () => {
+      if (!res.writableEnded) controller.abort();
+    };
+    res.on("close", closed);
+    const timer = setTimeout(() => controller.abort(), config.timeout);
+    const started = clock.now();
+    let result = "ok";
+
+    const meter = metered(budget, {
+      onSend: (share: Share) =>
+        countSend({
+          share,
+          row,
+          signal,
+          check() {
+            if (row.status !== "ready" || row.answers.length !== n - 1)
+              throw new Superseded();
+          },
+          short: (spare, { day }) => day !== today() || spare <= 0,
+          // Everything the round may still send, this request included.
+          reserve: () =>
+            setAside(
+              allowance,
+              row,
+              today(),
+              { main: limit - budget.used + 1, writer: 0 },
+              false,
+            ),
+          state,
+          write: (patch) => tryWrite(row, patch),
+          drop: () => new Superseded(),
+        }),
+      onSent: (model) => record.count(`requests:${model}`),
+      onBusy: (model) => record.count(`busy:${model}`),
+    });
+    const model = meter.perRequest(meter.sending(models.reader, "main"));
+
+    try {
+      if (!question.code)
+        return {
+          checked: null,
+          coaching: await coachAnswer(question, answer, {
+            model,
+            budget,
+            spare,
+            signal,
+          }),
+        };
+      const round: Round = {
+        snapshot: await repos(row, signal),
+        ledger,
+        budget,
+        spare,
+      };
+      const run = question.kind === "connect" ? checkClaim : checkAnswer;
+      return {
+        checked: await run(round, question.code, answer, model, signal),
+        coaching: null,
+      };
+    } catch (error) {
+      const reply = replyFor(error, signal.aborted, clock.now());
+      result = reply.code!;
+      if (reply.code === "ai_failed")
+        console.log(
+          JSON.stringify({
+            event: "answer_failed",
+            type: (error as Error)?.name,
+          }),
+        );
+      throw reply;
+    } finally {
+      clearTimeout(timer);
+      res.off("close", closed);
+      record.step(row.id, {
+        step: "answer",
+        model: models.reader.name,
+        ms: clock.now() - started,
+        result,
+      });
+      // What was used stays used, whether or not the answer is saved. A round
+      // stopped meanwhile gives back what was just set aside for it.
+      await write(row, state)
+        .then(() => row.status === "stopped" && allowance.settle(row))
+        .catch(() =>
+          console.log(JSON.stringify({ event: "answer_count_failed" })),
+        );
+    }
+  }
+
+  return { check, countSpoken };
+}

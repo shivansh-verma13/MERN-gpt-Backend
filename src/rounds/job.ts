@@ -76,6 +76,9 @@ export type JobDeps = {
   onEvent?: (event: JobEvent) => void;
 };
 
+// A retry that came while the round's last job was still here.
+export class StillRunning extends Error {}
+
 export function shownStatus(round: CodeRound, now: number): RoundStatus {
   return ACTIVE.includes(round.status) &&
     now - Date.parse(round.beatAt) > STALE_MS
@@ -512,7 +515,7 @@ export function createJobs(deps: JobDeps) {
       if (job.retry) return job.retry;
       const round = await store.get("code_rounds", roundId);
       if (round && shownStatus(round, clock.now()) === "stopped")
-        throw new Error("The round's last job has not ended yet.");
+        throw new StillRunning("The round's last job has not ended yet.");
     },
     async idle(): Promise<void> {
       while (running.size)

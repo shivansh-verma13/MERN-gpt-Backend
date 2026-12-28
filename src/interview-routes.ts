@@ -21,10 +21,159 @@ import {
   IntegrityInput,
   TranscriptOutput,
 } from "./interview.js";
-import type { Interview, ModelRequest } from "./interview.js";
+import type { IntegrityEvent, Interview, ModelRequest } from "./interview.js";
 
-const regionMessage =
+export const regionMessage =
   "Live AI practice isn't available in your region. Your answer wasn't sent.";
+
+// The events and spoken answers below are shared with the practice rounds,
+// whose replies also carry a code.
+type Fail = (status: number, message: string, code: string) => HttpError;
+
+export async function recordEvent(
+  res: Response,
+  input: IntegrityEvent,
+  {
+    locks,
+    id,
+    fail,
+    load,
+    save,
+  }: {
+    locks: Set<string>;
+    id: string;
+    fail: Fail;
+    // The caller's own session, or a 404.
+    load(): Promise<{
+      format?: Interview["format"];
+      integrity?: IntegrityEvent[];
+    }>;
+    save(integrity: IntegrityEvent[]): Promise<unknown>;
+  },
+) {
+  if (locks.has(id))
+    throw fail(409, "Session update in progress; retry this event.", "busy");
+  locks.add(id);
+  try {
+    const v = await load();
+    if (v.format !== "simulation")
+      throw fail(
+        422,
+        "Integrity events are for simulation sessions.",
+        "not_simulation",
+      );
+    const events = v.integrity ?? [];
+    if (events.some((e) => e.id === input.id)) return res.json({ ok: true });
+    if (events.length >= 100)
+      throw fail(429, "Integrity log is full.", "log_full");
+    await save([...events, input]);
+    res.json({ ok: true });
+  } finally {
+    locks.delete(id);
+  }
+}
+
+export const audioBody = raw({
+  type: ["audio/webm", "audio/ogg", "audio/mp4", "audio/wav"],
+  limit: "4mb",
+});
+
+export async function transcribeClip(
+  req: Request,
+  res: Response,
+  {
+    config,
+    blocked,
+    locks,
+    id,
+    session,
+    fail,
+    count,
+    reply,
+  }: {
+    config: Config;
+    blocked: boolean;
+    locks: Set<string>;
+    id: string;
+    session: { version: number; open: boolean; mode: "demo" | "live" };
+    fail: Fail;
+    // Takes the request from its limits, just before it is sent.
+    count(): Promise<void>;
+    reply(output: { transcript: string }): unknown;
+  },
+) {
+  if (
+    !req.get("X-Interview-Version") ||
+    Number(req.get("X-Interview-Version")) !== session.version
+  )
+    throw fail(409, "Session changed. Reload before transcribing.", "changed");
+  if (!session.open) throw fail(409, "Session is complete.", "not_ready");
+  if (session.mode === "live" && blocked)
+    throw fail(451, regionMessage, "region");
+  if (!Buffer.isBuffer(req.body) || req.body.length < 100)
+    throw fail(422, "Send an audio clip in a supported format.", "audio");
+  if (req.get("X-Audio-Consent") !== "true")
+    throw fail(422, "Audio processing consent is required.", "consent");
+  if (session.mode !== "live" || !config.transcribe)
+    throw fail(
+      503,
+      "Live Gemini transcription is unavailable. Use the typed answer.",
+      "transcription_unavailable",
+    );
+  if (locks.has(id))
+    throw fail(409, "A session request is already running.", "busy");
+  locks.add(id);
+  const controller = new AbortController();
+  const close = () => {
+    if (!res.writableEnded) controller.abort();
+  };
+  res.on("close", close);
+  const timer = setTimeout(() => controller.abort(), config.timeout);
+  const started = performance.now();
+  try {
+    await count();
+    const result = await Promise.race([
+      config.transcribe(
+        req.body,
+        String(req.get("Content-Type")).split(";")[0],
+        controller.signal,
+      ),
+      new Promise<never>((_, reject) =>
+        controller.signal.addEventListener(
+          "abort",
+          () => reject(new Error("Aborted")),
+          { once: true },
+        ),
+      ),
+    ]);
+    const output = TranscriptOutput.parse(result);
+    if (!output.transcript.trim())
+      throw fail(
+        422,
+        "No intelligible speech found. Retry or type your answer.",
+        "no_speech",
+      );
+    console.log(
+      JSON.stringify({
+        event: "transcription",
+        latencyMs: Math.round(performance.now() - started),
+        tokens: result.tokens,
+      }),
+    );
+    reply(output);
+  } catch (e) {
+    if (e instanceof HttpError) throw e;
+    throw fail(
+      controller.signal.aborted ? 504 : 502,
+      "Transcription failed. Your clip stays available for retry.",
+      controller.signal.aborted ? "timeout" : "transcription_failed",
+    );
+  } finally {
+    clearTimeout(timer);
+    res.off("close", close);
+    locks.delete(id);
+  }
+}
 
 export function registerInterviews(
   app: Express,
@@ -36,6 +185,9 @@ export function registerInterviews(
   ) => RequestHandler,
 ) {
   const locks = new Set<string>();
+  // The older replies carry no code.
+  const fail = (status: number, message: string) =>
+    new HttpError(status, message);
   const regionBlocked = (req: Request) =>
     config.mode === "live" && !liveAllowed(req, config);
   const present = (v: Interview) => ({
@@ -287,128 +439,55 @@ export function registerInterviews(
     wrap(async (req, res) => {
       const input = IntegrityInput.parse(req.body);
       const id = String(req.params.id);
-      if (locks.has(id))
-        throw new HttpError(
-          409,
-          "Session update in progress; retry this event.",
-        );
-      locks.add(id);
-      try {
-        const v = await own(id, res.locals.user.id);
-        if (v.format !== "simulation")
-          throw new HttpError(
-            422,
-            "Integrity events are for simulation sessions.",
-          );
-        const events = v.integrity ?? [];
-        if (events.some((e) => e.id === input.id))
-          return res.json({ ok: true });
-        if (events.length >= 100)
-          throw new HttpError(429, "Integrity log is full.");
-        await store.update(
-          "interviews",
-          id,
-          { ownerId: v.ownerId, version: v.version },
-          { integrity: [...events, input] },
-        );
-        res.json({ ok: true });
-      } finally {
-        locks.delete(id);
-      }
+      let v: Interview;
+      await recordEvent(res, input, {
+        locks,
+        id,
+        fail,
+        load: async () => (v = await own(id, res.locals.user.id)),
+        save: (integrity) =>
+          store.update(
+            "interviews",
+            id,
+            { ownerId: v.ownerId, version: v.version },
+            { integrity },
+          ),
+      });
     }),
   );
   app.post(
     "/api/interviews/:id/transcribe",
     protect,
-    raw({
-      type: ["audio/webm", "audio/ogg", "audio/mp4", "audio/wav"],
-      limit: "4mb",
-    }),
+    audioBody,
     wrap(async (req, res) => {
       const id = String(req.params.id);
       const v = await own(id, res.locals.user.id);
-      if (
-        !req.get("X-Interview-Version") ||
-        Number(req.get("X-Interview-Version")) !== v.version
-      )
-        throw new HttpError(
-          409,
-          "Session changed. Reload before transcribing.",
-        );
-      if (v.status !== "active")
-        throw new HttpError(409, "Session is complete.");
-      if (v.mode === "live" && regionBlocked(req))
-        throw new HttpError(451, regionMessage);
-      if (!Buffer.isBuffer(req.body) || req.body.length < 100)
-        throw new HttpError(422, "Send an audio clip in a supported format.");
-      if (req.get("X-Audio-Consent") !== "true")
-        throw new HttpError(422, "Audio processing consent is required.");
-      if (v.mode !== "live" || !config.transcribe)
-        throw new HttpError(
-          503,
-          "Live Gemini transcription is unavailable. Use the typed answer.",
-        );
-      if (locks.has(id))
-        throw new HttpError(409, "A session request is already running.");
-      locks.add(id);
-      const controller = new AbortController();
-      const close = () => {
-        if (!res.writableEnded) controller.abort();
-      };
-      res.on("close", close);
-      const timer = setTimeout(() => controller.abort(), config.timeout);
-      const started = performance.now();
-      try {
-        const day = new Date().toISOString().slice(0, 10);
-        if ((await store.reserve(v.ownerId, day, config.dailyLimit)) < 0)
-          throw new HttpError(429, "Daily practice request limit reached.");
-        if (
-          (await store.reserve(
-            "__provider_budget",
-            day,
-            config.globalDailyLimit ?? 30,
-          )) < 0
-        )
-          throw new HttpError(429, "Daily AI budget reached.");
-        const result = await Promise.race([
-          config.transcribe(
-            req.body,
-            String(req.get("Content-Type")).split(";")[0],
-            controller.signal,
-          ),
-          new Promise<never>((_, reject) =>
-            controller.signal.addEventListener(
-              "abort",
-              () => reject(new Error("Aborted")),
-              { once: true },
-            ),
-          ),
-        ]);
-        const output = TranscriptOutput.parse(result);
-        if (!output.transcript.trim())
-          throw new HttpError(
-            422,
-            "No intelligible speech found. Retry or type your answer.",
-          );
-        console.log(
-          JSON.stringify({
-            event: "transcription",
-            latencyMs: Math.round(performance.now() - started),
-            tokens: result.tokens,
-          }),
-        );
-        res.json(output);
-      } catch (e) {
-        if (e instanceof HttpError) throw e;
-        throw new HttpError(
-          controller.signal.aborted ? 504 : 502,
-          "Transcription failed. Your clip stays available for retry.",
-        );
-      } finally {
-        clearTimeout(timer);
-        res.off("close", close);
-        locks.delete(id);
-      }
+      await transcribeClip(req, res, {
+        config,
+        blocked: regionBlocked(req),
+        locks,
+        id,
+        session: {
+          version: v.version,
+          open: v.status === "active",
+          mode: v.mode,
+        },
+        fail,
+        count: async () => {
+          const day = new Date().toISOString().slice(0, 10);
+          if ((await store.reserve(v.ownerId, day, config.dailyLimit)) < 0)
+            throw new HttpError(429, "Daily practice request limit reached.");
+          if (
+            (await store.reserve(
+              "__provider_budget",
+              day,
+              config.globalDailyLimit ?? 30,
+            )) < 0
+          )
+            throw new HttpError(429, "Daily AI budget reached.");
+        },
+        reply: (output) => res.json(output),
+      });
     }),
   );
   app.post(

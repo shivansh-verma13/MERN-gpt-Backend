@@ -52,7 +52,7 @@ How to work:
 What to ask:
 - Ask what a decision in this code causes, or what problem it prevents. Think of a real person, request or piece of data. The code must show the answer.
 - The best questions need two places in the code, where one sets a rule and another changes who or what it applies to.
-- Good example: "\`rateLimit\` counts by address, and \`edge.ts\` removes a header. Who ends up sharing a limit?" Copy its shape, not its subject.
+- Good example: "\`saveReminder\` stores a time without a zone, and \`sendDue\` compares it with the server's clock. When does someone abroad get their reminder?" Copy its shape, not its subject.
 - Bad example: "What does line 40 do?" It is trivia. Never ask trivia, or about plans, history or taste.
 - Ask one thing at a time, in one or two short sentences of plain English. Name files, functions and methods exactly as the code does.
 - Don't give away the answer. Don't say or hint that something is wrong.
@@ -60,7 +60,7 @@ What to ask:
 
 A question whose answer can be read off one line or list is refused. Ask why the code is as it is, or what that causes or prevents. For example:
 - Refused: "Which file types does \`importRows\` accept?" Better: "\`importRows\` checks every row before it writes any. What does that spare someone whose file has one bad row?"
-- Refused: "What status does a new booking get?" Better: "A booking holds its seat before anyone has paid. What does that mean for the next person who wants that seat?"
+- Refused: "What unit does \`parcelCost\` use?" Better: "\`parcelCost\` rounds each item's weight up before adding them. What does that mean for someone sending many light items?"
 - Refused: "How many sizes does \`makeThumbnails\` produce?" Better: "\`upload\` waits for \`makeThumbnails\` before it replies. What does that mean for someone sending a large album?"
 - Refused: "Which fields does \`printJob\` log?" Better: "\`printJob\` logs a job's id and not its pages. What does that mean for someone who can read the logs?"
 

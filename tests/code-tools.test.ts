@@ -383,7 +383,6 @@ const escaped: [string, string, number, number][] = [
   ["an escaped tab and backslash", twice(`${JOIN}\n${SEND}`), 2, 3],
   ["a real backslash, quoted exactly", JOIN, 2, 2],
   ["a real backslash in an escaped quote", twice(`${KEY}\n${JOIN}`), 1, 2],
-  ["an escaped line break at each end", `\\n${KEY}\\n`, 1, 1],
 ];
 for (const [what, quote, from, to] of escaped)
   test(`locate reads ${what}`, () => {
@@ -412,4 +411,29 @@ test("locate still refuses a wrong quote that is escaped", () => {
     twice(twice(`${KEY}\n${JOIN}`)),
   ])
     assert.equal(inFile(ESCAPABLE, quote), null, quote);
+});
+
+const lookalikes: [string, string, string][] = [
+  ["string", String.raw`text.split("\\n")`, String.raw`text.split("\n")`],
+  ["regex", String.raw`text.split(/\\d+/)`, String.raw`text.split(/\d+/)`],
+];
+for (const [what, first, third] of lookalikes)
+  test(`locate does not turn part of a ${what} line into another line`, () => {
+    const code = [
+      `const rows = ${first}; // keeps them apart`,
+      "keep(rows);",
+      `const rows = ${third};`,
+    ].join("\n");
+    assert.equal(inFile(code, `const rows = ${first};`), null);
+    assert.equal(inFile(code, `const rows = ${third};`)?.from, 3);
+  });
+
+test("locate refuses a quote whose end is blank only once unescaped", () => {
+  const code = "ot_allowed(user);\n\nsend(user.id);";
+  for (const quote of [
+    String.raw`\not_allowed(user);`,
+    String.raw`send(user.id);\n`,
+    String.raw`\nsend(user.id);`,
+  ])
+    assert.equal(inFile(code, quote), null, quote);
 });

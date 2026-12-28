@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { AgentError, Budget, runAgent, type AgentModel } from "./agent.js";
-import { locate, provedAbsent } from "./evidence.js";
+import { locate, provedAbsent, unescapeOne } from "./evidence.js";
 import {
   CHECK_REQUESTS,
   CHECK_SYSTEM,
@@ -97,6 +97,15 @@ const clean = (text: string) =>
     .filter((sentence) => !LINE_NUMBER.test(sentence))
     .join(" ")
     .trim();
+
+// Undoes stray escapes in the model's prose. One that the code we show with it
+// holds is part of that code, and stays.
+const unescapeProse = (text: string, shown: Evidence[] = []) =>
+  text.replace(/\\(r\\n|[nt"`\\])/g, (escape, code: string) =>
+    shown.some(({ quote }) => quote.includes(escape))
+      ? escape
+      : unescapeOne(code),
+  );
 
 const filled = (texts: string[]) =>
   texts.map((text) => text.trim()).filter(Boolean);
@@ -320,9 +329,11 @@ function findClaim(
     sentences,
     turns,
   }: ReturnType<typeof readAnswer>,
-  claim: string,
+  given: string,
   result: Claim["result"],
 ) {
+  // Only a claim that is nowhere as given may have been escaped once too often.
+  const claim = all.includes(keyOf(given)) ? given : unescapeProse(given);
   const wanted = keyOf(claim);
   const stopped = claim.trim().endsWith(".");
   const strict = result === "contradicted";
@@ -426,7 +437,9 @@ function judge(round: Round, claim: Read): Claim {
       text,
       result,
       evidence,
-      note: clean(claim.note) || "The code we read does not settle this.",
+      note:
+        clean(unescapeProse(claim.note, evidence)) ||
+        "The code we read does not settle this.",
       wouldSettle:
         clean(claim.wouldSettle ?? "") || "The lines of code that decide this.",
     };
@@ -460,7 +473,7 @@ function judge(round: Round, claim: Read): Claim {
     );
 
   // A note written around a quote that is not there can't be trusted either.
-  const note = wrong.length ? "" : clean(claim.note);
+  const note = wrong.length ? "" : clean(unescapeProse(claim.note, evidence));
   const usual = `The code shown here ${result === "supported" ? "backs this up" : "conflicts with this"}.`;
   const names = absent.map((name) => `"${name}"`).join(", ");
   return {
@@ -560,16 +573,14 @@ export async function checkAnswer(
       read.push(each);
     }
 
-    const better = stronger && {
-      text: clean(stronger.text),
-      ...find(round, stronger.quotes),
-    };
+    const shown = find(round, stronger?.quotes ?? []);
+    const better = clean(unescapeProse(stronger?.text ?? "", shown.evidence));
     const claimed = merge(read.map((claim) => judge(round, claim)));
     const check: CheckedAnswer = {
       claims: [...leftOut(kept.check?.claims ?? [], claimed), ...claimed],
       stronger:
-        better?.text && better.evidence.length && !better.wrong.length
-          ? { text: better.text, evidence: better.evidence }
+        better && shown.evidence.length && !shown.wrong.length
+          ? { text: better, evidence: shown.evidence }
           : (kept.check?.stronger ?? null),
     };
     if (!reasons.length || budget.used >= last) return check;

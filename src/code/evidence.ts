@@ -19,15 +19,25 @@ function wholeLines(text: string, start: number, end: number) {
   return text.slice(first, last);
 }
 
-// Models often escape a quote once more than JSON needs.
-const unescaped = (quote: string) =>
-  quote.replace(/\\(r\\n|[nt"\\])/g, (_, code: string) =>
-    code === "t" ? "\t" : code === '"' || code === "\\" ? code : "\n",
+// What an escape stands for, given what follows its first backslash.
+export const unescapeOne = (code: string) =>
+  code === "t" ? "\t" : code === "n" || code === "r\\n" ? "\n" : code;
+
+const normalised = (quote: string) => quote.replaceAll("\r\n", "\n").trim();
+
+// Models often escape a quote once more than JSON needs. An end that is only
+// blank once undone would let "\not" match "ot", so that gives nothing.
+function unescaped(quote: string) {
+  const out = quote.replace(/\\(r\\n|[nt"\\])/g, (_, code: string) =>
+    unescapeOne(code),
   );
+  const lines = out.split("\n");
+  return lines[0].trim() && lines.at(-1)!.trim() ? out : "";
+}
 
 // Every place where the quote is found as whole lines.
 function matches(text: string, path: string, quote: string): Evidence[] {
-  const wanted = quote.replaceAll("\r\n", "\n").trim();
+  const wanted = normalised(quote);
   if ([...wanted.replace(/\s/g, "")].length < MIN_QUOTE) return [];
 
   const found: Evidence[] = [];
@@ -61,9 +71,14 @@ export function locate(
 ): Evidence | null {
   const text = snapshot.files.find((file) => file.path === path)?.text;
   if (text === undefined) return null;
-  // As given first, so that code which really holds "\n" still matches.
-  let found = matches(text, path, quote);
-  if (!found.length) found = matches(text, path, unescaped(quote));
+  // Only when the quote as given is nowhere, not even in part of a line. Else
+  // a refused part of one line could match another that does the opposite.
+  const given = normalised(quote);
+  const found = matches(
+    text,
+    path,
+    text.includes(given) ? given : unescaped(given),
+  );
 
   // What was opened most recently is what the interviewer most likely means.
   for (const range of [...ledger.opened].reverse()) {

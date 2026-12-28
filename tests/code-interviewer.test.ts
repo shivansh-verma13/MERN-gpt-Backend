@@ -200,6 +200,9 @@ test("the instructions ask for an effect and refuse one-line questions", async (
   assert.match(system, /read off one line or list is refused/i);
   assert.ok((system.match(/^- Refused: .+ Better: .+$/gm) ?? []).length >= 3);
   assert.match(system, /hint that something is wrong/i);
+  assert.match(system, /Good example: .*saveReminder.*sendDue/);
+  assert.match(system, /Refused: .*parcelCost/);
+  assert.doesNotMatch(system, /rateLimit|booking/);
   const [submit] = tools.slice(-1);
   const { items } = (
     submit.schema as {
@@ -1159,3 +1162,70 @@ for (const result of ["supported", "contradicted"])
       { path: "src/app.ts", from: 1, to: 2, quote: lines },
     ]);
   });
+
+const QUOTED = 'The "auth:" key is `shared` by all.';
+const escapedClaims: [string, string][] = [
+  ["double quotes", String.raw`The \"auth:\" key is`],
+  ["backticks", "key is \\`shared\\` by all."],
+  ["a line break", String.raw`by all.\nIt is not reset.`],
+];
+for (const [what, text] of escapedClaims)
+  test(`a claim with escaped ${what} keeps its result`, async () => {
+    const answer = `${QUOTED}\nIt is not reset.`;
+    const { checked, requests } = await check(
+      [reply(verdict([claim({ text })]))],
+      { answer },
+    );
+    assert.equal(requests.length, 1);
+    const [first] = checked.claims;
+    assert.equal(first.result, "supported");
+    assert.ok(answer.includes(first.text));
+    assert.doesNotMatch(first.text, /\\/);
+  });
+
+test("an escaped claim that leaves out a not is still refused", async () => {
+  const { checked, requests } = await check(
+    [
+      reply(
+        verdict([
+          claim({
+            text: String.raw`use the \"auth:\" key.`,
+            result: "contradicted",
+          }),
+        ]),
+      ),
+    ],
+    { answer: 'It does not use the "auth:" key.' },
+  );
+  assert.match(lastError(requests[1]), /leaves out a word/);
+  assert.equal(checked.claims[0].result, "unsettled");
+});
+
+for (const result of ["supported", "unsettled"])
+  test(`no stray escapes in what a ${result} claim shows`, async () => {
+    const { checked } = await check([
+      reply(
+        verdict([claim({ result, note: String.raw`The \"address\" goes.` })], {
+          text: String.raw`Say \"this\" and \`that\`.\nThen stop.`,
+          quotes: [dropped],
+        }),
+      ),
+    ]);
+    assert.equal(checked.claims[0].note, 'The "address" goes.');
+    assert.equal(checked.stronger?.text, 'Say "this" and `that`. Then stop.');
+  });
+
+test("an escape that the shown code holds stays in the note", async () => {
+  const line = String.raw`const body = lines.join("\n");`;
+  const note = String.raw`It joins with \"\n\".`;
+  const repo = snapshot({ files: [{ path: "a.ts", text: `${line}\n` }] });
+  const { checked } = await check(
+    [
+      reply(
+        verdict([claim({ note, quotes: [{ path: "a.ts", quote: line }] })]),
+      ),
+    ],
+    { repo },
+  );
+  assert.equal(checked.claims[0].note, String.raw`It joins with "\n".`);
+});

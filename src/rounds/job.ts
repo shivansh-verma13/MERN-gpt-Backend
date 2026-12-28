@@ -7,7 +7,6 @@ import {
   writeQuestions,
   type Round,
 } from "../code/interviewer.js";
-import { READ_REQUESTS } from "../code/interviewer-prompts.js";
 import { RepoError, type Snapshot } from "../code/types.js";
 import type { Store } from "../types.js";
 import { createAllowance } from "./allowance.js";
@@ -54,7 +53,7 @@ export type NamedModel = { name: string; model: AgentModel };
 export type JobEvent = { roundId: string } & (
   | { type: "sent" | "busy" | "backup"; model: string }
   | { type: "step"; step: Stage; ms: number; result: string }
-  | { type: "ready" }
+  | { type: "ready" | "refused_quote" }
   | { type: "stopped"; reason: string }
 );
 export type JobDeps = {
@@ -277,25 +276,32 @@ export function createJobs(deps: JobDeps) {
         throw new Error("The round kept changing.");
       });
 
-    // Asks for all that the rest of the round needs, because on a new day what
-    // was left of the old one is replaced.
-    async function reserve(share: "main" | "writer") {
+    // Sets aside all that the round may still send, its answers included, so that
+    // a person is not cut off between questions. On a new day what was left of
+    // the old one is replaced. `next` is the share of the request about to go.
+    async function reserve(next: "main" | "writer" | null) {
       const day = at().slice(0, 10);
       const { amount, sent, writerAmount, writerSent, ...held } = row.reserved;
-      const writes = share === "writer";
-      // A main request during the writing is the backup's.
-      const main =
-        (stage === "reading" ? READ_REQUESTS : 0) +
-        (stage === "writing" && !writes ? 1 : 0) +
-        1;
-      const writer = writes || stage === "reading" ? 1 : 0;
+      // The request about to go is in budget.used already. A writer's one needs
+      // a main request too if the backup has to stand in for it.
+      const coming =
+        next === "main" || (next === "writer" && models.backup) ? 1 : 0;
+      const main = round.budget.limit - round.budget.used + coming;
+      const writer = next === "writer" || stage === "reading" ? 1 : 0;
       const same = held.day === day;
       const more = (need: number, left: number) =>
-        same ? Math.max(0, need - left) : need;
-      const result = await allowance.reserveMore(row, day, {
+        Math.max(0, same ? need - left : need);
+      const asked = {
         main: more(main, amount - sent),
         writer: more(writer, writerAmount - writerSent),
-      });
+      };
+      let result = await allowance.reserveMore(row, day, asked);
+      // The reading can go on: the backup will do the writing.
+      if (result === "writer" && next === "main" && models.backup)
+        result = await allowance.reserveMore(row, day, {
+          ...asked,
+          writer: 0,
+        });
       if (result !== "ok") throw new Stop(`${result}_limit`);
     }
 
@@ -382,13 +388,22 @@ export function createJobs(deps: JobDeps) {
       return unlessAborted(slept, signal).finally(() => cancel());
     };
     const reader = perRequest(sending(models.reader, "main"));
-    const writer = perRequest(
-      patient(sending(models.writer, "writer"), {
-        waits: BUSY_WAITS,
-        backup: models.backup && sending(models.backup, "main", true),
-        sleep,
-      }),
-    );
+    const backup = models.backup && sending(models.backup, "main", true);
+    const primary = patient(sending(models.writer, "writer"), {
+      waits: BUSY_WAITS,
+      backup,
+      sleep,
+    });
+    // A writer's share that is full is no different from a writer that is busy.
+    const writer = perRequest(async (request) => {
+      try {
+        return await primary(request);
+      } catch (error) {
+        const full = error instanceof Stop && error.reason === "writer_limit";
+        if (!full || !backup) throw error;
+        return backup(request);
+      }
+    });
     const onStep = (text: string) => void steps.push({ text, at: at() });
 
     // Does one stage and saves what it made, with the status that comes next.
@@ -474,6 +489,7 @@ export function createJobs(deps: JobDeps) {
               writer,
               signal,
               onStep,
+              () => emit({ roundId: id, type: "refused_quote" }),
             );
             return { status: "planning" };
           });
@@ -490,8 +506,10 @@ export function createJobs(deps: JobDeps) {
         });
       }
       cancelBeat();
-      // Before "ready", so that nothing reserved for an answer is taken back.
-      await inTurn(() => settleQuietly(row));
+      // A retry that had nothing left to send still has its answers to come.
+      if (again && row.reserved.sent >= row.reserved.amount)
+        await inTurn(() => reserve(null));
+      // What is left stays reserved for the answers.
       await save(() => ({ ...state(), status: "ready" }));
       emit({ roundId: id, type: "ready" });
     } catch (error) {
@@ -502,8 +520,7 @@ export function createJobs(deps: JobDeps) {
       if (superseded) {
         // reserveMore may have added to a round that had been stopped.
         const latest = await store.get("code_rounds", id);
-        if (latest && !ACTIVE.includes(latest.status))
-          await settleQuietly(latest);
+        if (latest?.status === "stopped") await settleQuietly(latest);
         return;
       }
       const failure = signal.reason instanceof Stop ? signal.reason : error;
@@ -533,7 +550,7 @@ export function createJobs(deps: JobDeps) {
     }
   }
 
-  // A round left unsettled is settled when it is retried or the server starts.
+  // A stopped round left unsettled is settled when it is retried or the server starts.
   async function settleQuietly(row: CodeRound) {
     try {
       await allowance.settle(row);

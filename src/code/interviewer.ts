@@ -180,6 +180,7 @@ function readQuestion(
   item: unknown,
   kept: CodeQuestion[],
   shown: Ledger["opened"],
+  onRefusedQuote?: () => void,
 ): CodeQuestion | string {
   const parsed = questionInput.safeParse(item);
   if (!parsed.success) return problem(parsed.error);
@@ -202,6 +203,8 @@ function readQuestion(
     { ...round, ledger: { ...round.ledger, opened: shown } },
     given,
   );
+  // Told of each, for the counts.
+  wrong.forEach(() => onRefusedQuote?.());
   if (wrong.length) return `${wrong.join("; ")}: ${QUOTE_ERROR}`;
   const unshown = evidence.filter(
     ({ path, from, to }) =>
@@ -209,6 +212,7 @@ function readQuestion(
         (range) => range.path === path && from >= range.from && to <= range.to,
       ),
   );
+  unshown.forEach(() => onRefusedQuote?.());
   if (unshown.length)
     return `${unshown.map(({ path, quote }) => `${short(quote)} in ${short(path)}`).join("; ")}: quote only from the lines you were given`;
   const unknown = flow.filter((path) => !files.some((f) => f.path === path));
@@ -325,6 +329,7 @@ export async function writeQuestions(
   writer: AgentModel,
   signal: AbortSignal,
   onStep?: (step: string) => void,
+  onRefusedQuote?: () => void,
 ): Promise<CodeQuestion[]> {
   const repo = listing(createTools(round.snapshot, round.ledger));
   // What the writer is shown is also all that its questions may rest on.
@@ -363,7 +368,7 @@ export async function writeQuestions(
       );
       const dropped: string[] = [];
       for (const [index, item] of questions.entries()) {
-        const read = readQuestion(round, item, kept, shown);
+        const read = readQuestion(round, item, kept, shown, onRefusedQuote);
         if (typeof read !== "string") kept.push(read);
         else {
           const { text } = (item ?? {}) as { text?: unknown };

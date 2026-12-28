@@ -278,6 +278,7 @@ async function setup(t: TestContext, options: Setup = {}) {
 }
 
 const none = { account: 0, codeRound: 0, practice: 0, code: 0, writer: 0 };
+const left = ({ reserved }: CodeRound) => reserved.amount - reserved.sent;
 const reasons = (events: JobEvent[]) =>
   events.flatMap((event) => (event.type === "stopped" ? [event.reason] : []));
 
@@ -329,10 +330,10 @@ test("a code round goes reading, writing, planning, ready, and saves after each"
   assert.equal(row.spareLeft, 1);
   assert.equal(row.ledger.opened.length, 1);
   assert.ok(row.steps.length >= 2 && row.steps.every(({ at }) => at));
-  // What was never sent went back.
+  // What is left stays reserved for the answers.
   assert.deepEqual(row.reserved, {
     day: DAY,
-    amount: 2,
+    amount: 12,
     sent: 2,
     writerAmount: 1,
     writerSent: 1,
@@ -340,7 +341,7 @@ test("a code round goes reading, writing, planning, ready, and saves after each"
   assert.deepEqual(await s.totals(), {
     ...none,
     codeRound: 1,
-    code: 2,
+    code: 12,
     writer: 1,
   });
   assert.deepEqual(
@@ -373,7 +374,7 @@ test("a round without code goes straight to planning and never calls GitHub", as
   assert.equal((await s.get(id)).status, "ready");
   assert.equal(s.fetched.length, 0);
   assert.equal(s.writer.calls.length, 0);
-  assert.deepEqual(await s.totals(), { ...none, account: 1, practice: 1 });
+  assert.deepEqual(await s.totals(), { ...none, account: 5, practice: 5 });
 });
 
 test("a restart while writing: after 90 seconds it shows stopped; retry writes again and does not read again", async (t) => {
@@ -406,7 +407,7 @@ test("a restart while writing: after 90 seconds it shows stopped; retry writes a
   assert.deepEqual(await s.totals(), {
     ...none,
     codeRound: 1,
-    code: 2,
+    code: 10,
     writer: 2,
   });
 });
@@ -512,7 +513,7 @@ test("a writer still busy hands over to the backup model", async (t) => {
   assert.deepEqual(await s.totals(), {
     ...none,
     codeRound: 1,
-    code: 3,
+    code: 12,
     writer: 3,
   });
   assert.deepEqual(
@@ -636,7 +637,7 @@ test("when GitHub can't be reached the day's round stays used, and retry goes on
   assert.deepEqual(await s.totals(), {
     ...none,
     codeRound: 1,
-    code: 2,
+    code: 12,
     writer: 1,
   });
 });
@@ -777,14 +778,14 @@ test("a retry on a new day sets aside that day's requests", async (t) => {
   assert.equal(row.status, "ready");
   assert.deepEqual(row.reserved, {
     day: "2026-10-05",
-    amount: 1,
+    amount: 9,
     sent: 1,
     writerAmount: 1,
     writerSent: 1,
   });
   assert.deepEqual(await s.totals("owner-1", "2026-10-05"), {
     ...none,
-    code: 1,
+    code: 9,
     writer: 1,
   });
   assert.deepEqual(await s.totals(), {
@@ -861,6 +862,9 @@ test("questions already planned are not planned again", async (t) => {
   assert.equal(s.reader.calls.length, 1);
   assert.equal((await s.get(id)).status, "ready");
   assert.deepEqual((await s.get(id)).questions, questions);
+  // Nothing was sent, and the answers still have their requests.
+  assert.equal(left(await s.get(id)), 4);
+  assert.deepEqual(await s.totals(), { ...none, account: 5, practice: 5 });
 });
 
 test("a save that loses a race is made again, and the request sent", async (t) => {
@@ -1138,4 +1142,152 @@ test("a round deleted after its time ran out is simply let go", async (t) => {
   const id = await s.add();
   await s.run(id, s.jobs.start(id), MAX_JOB_MS);
   assert.equal(s.logs.join("\n").includes("round_job_failed"), false);
+});
+
+for (const [when, wait] of [
+  ["the same day", 0],
+  ["the next day", 86_400_000],
+] as const)
+  test(`a round stopped while writing and retried ${when} is ready with enough for its answers`, async (t) => {
+    let fail = true;
+    const s = await setup(t, {
+      writer: () => {
+        if (fail) throw new AgentError("quota", "full");
+        return writing();
+      },
+    });
+    const id = await s.add();
+    await s.run(id);
+    assert.equal(left(await s.get(id)), 0);
+    await s.time.advance(wait);
+    fail = false;
+    await s.run(id, s.jobs.retry(id));
+    const row = await s.get(id);
+    assert.equal(row.status, "ready");
+    assert.equal(left(row), 12 - row.requestsUsed);
+  });
+
+test("a retried round without code is ready with enough for its answers", async (t) => {
+  let fail = true;
+  const s = await setup(t, {
+    reader: (request) => {
+      if (fail) throw new AgentError("quota", "full");
+      return planning(request);
+    },
+  });
+  const id = await s.add("owner-1", false);
+  await s.run(id);
+  fail = false;
+  await s.run(id, s.jobs.retry(id));
+  const row = await s.get(id);
+  assert.equal(row.status, "ready");
+  assert.equal(left(row), 5 - row.requestsUsed);
+  assert.deepEqual(await s.totals(), { ...none, account: 5, practice: 5 });
+});
+
+test("a retry whose writer is backed up still has enough for its answers", async (t) => {
+  let fail = true;
+  const s = await setup(t, {
+    writer: () => {
+      if (fail) throw new AgentError("quota", "full");
+      throw busy();
+    },
+    backup: () => writing(),
+  });
+  const id = await s.add();
+  await s.run(id);
+  fail = false;
+  await s.run(id, s.jobs.retry(id));
+  const row = await s.get(id);
+  assert.equal(row.status, "ready");
+  assert.ok(left(row) >= 12 - row.requestsUsed);
+});
+
+test("a writer's share that is full goes to the backup", async (t) => {
+  const s = await setup(t, {
+    limits: { writerDailyLimit: 1 },
+    writer: () => {
+      throw busy();
+    },
+    backup: () => writing(),
+  });
+  const id = await s.add();
+  await s.run(id);
+  const row = await s.get(id);
+  assert.equal(row.status, "ready");
+  assert.equal(s.writer.calls.length, 1);
+  assert.equal(s.backup?.calls.length, 1);
+  assert.equal(row.requestsUsed, 3);
+  assert.equal((await s.totals()).writer, 1);
+});
+
+test("a retried reading goes on to the backup when the writer's share is full", async (t) => {
+  let down = true;
+  const s = await setup(t, {
+    limits: { writerDailyLimit: 1 },
+    fetch: async () => {
+      if (down) throw new RepoError("github_unavailable", "down");
+      return structuredClone(snapshot);
+    },
+    backup: () => writing(),
+  });
+  const id = await s.add();
+  await s.run(id);
+  // Others fill the writer's share.
+  assert.equal(await s.store.reserveMany("__writer_budget", DAY, 1, 1), true);
+  down = false;
+  await s.run(id, s.jobs.retry(id));
+  const row = await s.get(id);
+  assert.equal(row.status, "ready");
+  assert.equal(s.writer.calls.length, 0);
+  assert.equal(s.backup?.calls.length, 1);
+  assert.ok(left(row) >= 12 - row.requestsUsed);
+});
+
+test("a ready round is left alone by the settling of stale rounds", async (t) => {
+  const s = await setup(t);
+  const id = await s.add();
+  await s.run(id);
+  const row = await s.get(id);
+  const totals = await s.totals();
+  assert.ok(left(row) > 0);
+  assert.equal(await settleStale(s.store, START + 86_000_000), 0);
+  assert.deepEqual(await s.get(id), row);
+  assert.deepEqual(await s.totals(), totals);
+});
+
+test("a job overtaken by a finished round takes nothing back from it", async (t) => {
+  const s = await setup(t, {
+    reader: async () => {
+      const row = await s.get();
+      await s.store.update(
+        "code_rounds",
+        row.id,
+        {},
+        { version: row.version + 1, status: "ready" },
+      );
+      return reading();
+    },
+  });
+  const id = await s.add();
+  await s.run(id);
+  assert.equal(left(await s.get(id)), 11);
+});
+
+test("each quote refused in the writing is reported", async (t) => {
+  const s = await setup(t, {
+    writer: (_, call) => {
+      if (call > 1) return writing();
+      const [{ args }] = writing().calls;
+      const { questions } = args as { questions: { quotes: object[] }[] };
+      questions[0].quotes = [
+        { path: "src/notes.ts", quote: "await notes.drop();" },
+      ];
+      return reply({ name: "submit_questions", args: { questions } });
+    },
+  });
+  const id = await s.add();
+  await s.run(id);
+  assert.equal((await s.get(id)).status, "ready");
+  assert.equal(s.events.filter((e) => e.type === "refused_quote").length, 1);
 });

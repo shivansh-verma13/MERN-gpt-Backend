@@ -1,4 +1,4 @@
-import { test, after } from "node:test";
+import { test, after, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -54,6 +54,43 @@ const totals = async (store: Store, ownerId: string, period = day) => ({
 });
 const none = { account: 0, codeRound: 0, practice: 0, code: 0, writer: 0 };
 
+const reserved = (
+  hasCode: boolean,
+  changes: Partial<CodeRound["reserved"]> = {},
+): CodeRound["reserved"] => ({
+  day,
+  amount: hasCode ? 12 : 5,
+  sent: 0,
+  writerAmount: hasCode ? 1 : 0,
+  writerSent: 0,
+  ...changes,
+});
+
+// Makes giving back to these keys fail, and records every try.
+function failing(t: TestContext, store: Store, keys: string[]) {
+  const giveBack = store.giveBack.bind(store);
+  const tried: string[] = [];
+  t.mock.method(
+    store,
+    "giveBack",
+    async (key: string, period: string, amount: number) => {
+      tried.push(key);
+      if (keys.includes(key)) throw new Error(`cannot give back ${key}`);
+      return giveBack(key, period, amount);
+    },
+  );
+  return tried;
+}
+
+// A round that was started and saved.
+async function started(store: Store, ownerId: string, hasCode: boolean) {
+  const allowance = createAllowance(store, limits);
+  assert.equal(await allowance.startRound(ownerId, day, hasCode), "ok");
+  const mine = round(ownerId, hasCode);
+  await store.insert("code_rounds", mine);
+  return { allowance, mine };
+}
+
 function round(
   ownerId: string,
   hasCode: boolean,
@@ -82,7 +119,7 @@ function round(
     ratings: [],
     requestsUsed: 0,
     spareLeft: 1,
-    reserved: { day, amount: hasCode ? 12 : 5, sent: 0 },
+    reserved: reserved(hasCode),
     integrity: [],
     version: 0,
     createdAt: `${day}T00:00:00.000Z`,
@@ -209,14 +246,12 @@ for (const [name, open] of stores) {
     await allowance.startRound("a", day, true);
     await allowance.startRound("b", "2026-10-05", true);
     const mine = round("a", true, {
-      leads: [],
-      reserved: { day, amount: 12, sent: 7 },
+      reserved: reserved(true, { sent: 7, writerSent: 1 }),
     });
     await store.insert("code_rounds", mine);
     const stale = structuredClone(mine);
     await Promise.all([allowance.settle(mine), allowance.settle(stale)]);
     await allowance.settle(stale);
-    // Reading finished, so the writer may have been asked: its request stays.
     assert.deepEqual(await totals(store, "a"), {
       ...none,
       codeRound: 1,
@@ -225,22 +260,32 @@ for (const [name, open] of stores) {
     });
     assert.equal(await used(store, "__code_budget", "2026-10-05"), 12);
     const saved = await store.get("code_rounds", mine.id);
-    assert.deepEqual(saved?.reserved, { day, amount: 7, sent: 7 });
+    assert.deepEqual(
+      saved?.reserved,
+      reserved(true, { amount: 7, sent: 7, writerSent: 1 }),
+    );
     assert.equal(saved?.version, 1);
   });
 
-  test(`${name}: settle gives the writer's request back when reading never finished`, async () => {
+  test(`${name}: settle gives back an unsent writer request, even after reading`, async () => {
     const store = await open();
     const allowance = createAllowance(store, limits);
     await allowance.startRound("a", day, true);
-    const mine = round("a", true);
+    const mine = round("a", true, {
+      leads: [],
+      reserved: reserved(true, { sent: 12 }),
+    });
     await store.insert("code_rounds", mine);
     await allowance.settle(mine);
     await allowance.settle(mine);
-    assert.deepEqual(await totals(store, "a"), { ...none, codeRound: 1 });
+    assert.deepEqual(await totals(store, "a"), {
+      ...none,
+      codeRound: 1,
+      code: 12,
+    });
     // The caller's copy moves on with the saved one, so it can still save.
     assert.equal(mine.version, 1);
-    assert.equal(mine.reserved.amount, 0);
+    assert.equal(mine.reserved.writerAmount, 0);
   });
 
   test(`${name}: settle of a round without code gives back to the account and practice`, async () => {
@@ -250,7 +295,7 @@ for (const [name, open] of stores) {
     // The saved count is what is trusted, not the caller's copy.
     await store.insert(
       "code_rounds",
-      round("a", false, { reserved: { day, amount: 5, sent: 2 } }),
+      round("a", false, { reserved: reserved(false, { sent: 2 }) }),
     );
     await allowance.settle(round("a", false));
     assert.deepEqual(await totals(store, "a"), {
@@ -276,7 +321,7 @@ for (const [name, open] of stores) {
           raced = true;
           await update("code_rounds", mine.id, {}, {
             version: 1,
-            reserved: { day, amount: 5, sent: 1 },
+            reserved: reserved(false, { sent: 1 }),
           } as Partial<CodeRound>);
         }
         return update(...args);
@@ -288,6 +333,242 @@ for (const [name, open] of stores) {
       account: 1,
       practice: 1,
     });
+  });
+
+  test(`${name}: cancelStart gives back exactly what startRound took`, async () => {
+    const store = await open();
+    const allowance = createAllowance(store, {
+      ...limits,
+      codeDailyLimit: 24,
+    });
+    for (const hasCode of [true, false]) {
+      await allowance.startRound("other", day, hasCode);
+      const before = await totals(store, "a");
+      assert.equal(await allowance.startRound("a", day, hasCode), "ok");
+      await allowance.cancelStart("a", day, hasCode);
+      assert.deepEqual(await totals(store, "a"), before);
+    }
+  });
+
+  test(`${name}: a failed give-back does not lose the rest of a start`, async (t) => {
+    const store = await open();
+    const allowance = createAllowance(store, {
+      ...limits,
+      codeDailyLimit: 11,
+    });
+    const tried = failing(t, store, ["__code_round:a"]);
+    assert.equal(await allowance.startRound("a", day, true), "site");
+    assert.deepEqual(tried, ["__code_round:a", "__writer_budget"]);
+    assert.deepEqual(await totals(store, "a"), { ...none, codeRound: 1 });
+  });
+
+  test(`${name}: the first error is kept when a give-back fails too`, async (t) => {
+    const store = await open();
+    const reserve = store.reserveMany.bind(store);
+    t.mock.method(
+      store,
+      "reserveMany",
+      async (key: string, period: string, amount: number, limit: number) => {
+        if (key === "__code_budget") throw new Error("store down");
+        return reserve(key, period, amount, limit);
+      },
+    );
+    const tried = failing(t, store, ["__code_round:a"]);
+    await assert.rejects(
+      createAllowance(store, limits).startRound("a", day, true),
+      /store down/,
+    );
+    assert.deepEqual(tried, ["__code_round:a", "__writer_budget"]);
+    assert.equal(await used(store, "__writer_budget"), 0);
+  });
+
+  test(`${name}: cancelStart and settle try every give-back, then throw`, async (t) => {
+    const store = await open();
+    const { allowance, mine } = await started(store, "a", false);
+    await allowance.startRound("b", day, true);
+    const tried = failing(t, store, ["a", "__code_round:b"]);
+    await assert.rejects(allowance.cancelStart("b", day, true), /cannot give/);
+    assert.equal(await used(store, "__writer_budget"), 0);
+    assert.equal(await used(store, "__code_budget"), 0);
+    await assert.rejects(allowance.settle(mine), /cannot give back a/);
+    assert.equal(await used(store, "__provider_budget"), 0);
+    assert.equal(tried.length, 5);
+    // Already claimed, so nothing is given back a second time.
+    await allowance.settle(mine);
+    assert.equal(tried.length, 5);
+  });
+
+  test(`${name}: the shared code requests are reserved last`, async (t) => {
+    const store = await open();
+    const keys: string[] = [];
+    const reserve = store.reserveMany.bind(store);
+    t.mock.method(
+      store,
+      "reserveMany",
+      async (key: string, period: string, amount: number, limit: number) => {
+        keys.push(key);
+        return reserve(key, period, amount, limit);
+      },
+    );
+    const { allowance, mine } = await started(store, "a", true);
+    assert.equal(keys.at(-1), "__code_budget");
+    keys.length = 0;
+    await allowance.reserveMore(mine, "2026-10-05", { main: 2, writer: 1 });
+    assert.deepEqual(keys, ["__writer_budget", "__code_budget"]);
+  });
+
+  test(`${name}: settle throws when the round keeps changing`, async (t) => {
+    const store = await open();
+    const { allowance, mine } = await started(store, "a", false);
+    t.mock.method(store, "update", async () => false);
+    await assert.rejects(allowance.settle(mine), /kept changing/);
+    assert.equal(await used(store, "a"), 5);
+  });
+
+  test(`${name}: a saved code round reserves more without taking the day's round again`, async () => {
+    const store = await open();
+    const { allowance, mine } = await started(store, "a", true);
+    mine.status = "writing";
+    const more = () => allowance.reserveMore(mine, day, { main: 0, writer: 2 });
+    assert.equal(await more(), "ok");
+    assert.deepEqual(await totals(store, "a"), {
+      ...none,
+      codeRound: 1,
+      code: 12,
+      writer: 3,
+    });
+    const saved = await store.get("code_rounds", mine.id);
+    assert.deepEqual(saved?.reserved, reserved(true, { writerAmount: 3 }));
+    assert.deepEqual(mine.reserved, saved?.reserved);
+    assert.equal(mine.version, saved?.version);
+    // What the caller had not saved yet is left alone.
+    assert.equal(mine.status, "writing");
+    await allowance.settle(mine);
+    assert.deepEqual(await totals(store, "a"), { ...none, codeRound: 1 });
+  });
+
+  test(`${name}: reserving more for a round without code uses the account and practice`, async () => {
+    const store = await open();
+    const { allowance, mine } = await started(store, "a", false);
+    const add = (main: number) =>
+      allowance.reserveMore(mine, day, { main, writer: 0 });
+    assert.equal(await add(5), "ok");
+    assert.equal(await add(1), "account");
+    assert.deepEqual(await totals(store, "a"), {
+      ...none,
+      account: 10,
+      practice: 10,
+    });
+    assert.equal(mine.reserved.amount, 10);
+  });
+
+  test(`${name}: a refused reserveMore takes nothing`, async () => {
+    const store = await open();
+    const { mine } = await started(store, "a", true);
+    for (const [over, refused] of [
+      [{ codeDailyLimit: 12 }, "site"],
+      [{ writerDailyLimit: 1 }, "writer"],
+    ] as const) {
+      const allowance = createAllowance(store, { ...limits, ...over });
+      assert.equal(
+        await allowance.reserveMore(mine, day, { main: 1, writer: 1 }),
+        refused,
+      );
+    }
+    assert.deepEqual(await totals(store, "a"), {
+      ...none,
+      codeRound: 1,
+      code: 12,
+      writer: 1,
+    });
+    assert.equal((await store.get("code_rounds", mine.id))?.version, 0);
+  });
+
+  test(`${name}: reserving on a new day settles the old one first`, async () => {
+    const store = await open();
+    const { allowance, mine } = await started(store, "a", true);
+    await store.update("code_rounds", mine.id, {}, {
+      reserved: reserved(true, { sent: 4 }),
+    } as Partial<CodeRound>);
+    const next = "2026-10-05";
+    assert.equal(
+      await allowance.reserveMore(mine, next, { main: 3, writer: 1 }),
+      "ok",
+    );
+    assert.deepEqual(await totals(store, "a"), {
+      ...none,
+      codeRound: 1,
+      code: 4,
+    });
+    assert.deepEqual(await totals(store, "a", next), {
+      ...none,
+      code: 3,
+      writer: 1,
+    });
+    assert.deepEqual(mine.reserved, reserved(true, { day: next, amount: 3 }));
+    assert.deepEqual(
+      (await store.get("code_rounds", mine.id))?.reserved,
+      mine.reserved,
+    );
+  });
+
+  test(`${name}: two reserveMore calls at once are both saved`, async () => {
+    const store = await open();
+    const { allowance, mine } = await started(store, "a", true);
+    const stale = structuredClone(mine);
+    const add = (copy: CodeRound) =>
+      allowance.reserveMore(copy, day, { main: 0, writer: 1 });
+    assert.deepEqual(await Promise.all([add(mine), add(stale)]), ["ok", "ok"]);
+    const saved = await store.get("code_rounds", mine.id);
+    assert.equal(saved?.reserved.writerAmount, 3);
+    assert.equal(saved?.version, 2);
+    assert.equal(await used(store, "__writer_budget"), 3);
+    // The copy that saved second has everything, the other can't overwrite it.
+    const versions = [mine.version, stale.version].sort();
+    assert.deepEqual(versions, [1, 2]);
+  });
+
+  test(`${name}: reserveMore gives back what it took when the round cannot be saved`, async (t) => {
+    for (const update of [
+      async () => false,
+      async () => {
+        throw new Error("store down");
+      },
+    ]) {
+      const store = await open();
+      const { mine } = await started(store, "a", true);
+      const allowance = createAllowance(store, {
+        ...limits,
+        codeDailyLimit: 24,
+      });
+      const before = await totals(store, "a");
+      t.mock.method(store, "update", update);
+      await assert.rejects(
+        allowance.reserveMore(mine, day, { main: 2, writer: 1 }),
+        /kept changing|store down/,
+      );
+      assert.deepEqual(await totals(store, "a"), before);
+      assert.deepEqual(mine.reserved, reserved(true));
+    }
+  });
+
+  test(`${name}: reserveMore keeps what a save that did happen has recorded`, async (t) => {
+    const store = await open();
+    const { allowance, mine } = await started(store, "a", true);
+    const update = store.update.bind(store);
+    t.mock.method(
+      store,
+      "update",
+      async (...args: Parameters<Store["update"]>) => {
+        await update(...args);
+        throw new Error("reply lost");
+      },
+    );
+    await assert.rejects(
+      allowance.reserveMore(mine, day, { main: 0, writer: 1 }),
+      /reply lost/,
+    );
+    assert.equal(await used(store, "__writer_budget"), 2);
   });
 
   test(`${name}: daily counts add up and come back by day`, async () => {
@@ -307,6 +588,22 @@ for (const [name, open] of stores) {
     ]);
   });
 
+  test(`${name}: a second round for the same request is refused`, async () => {
+    const store = await open();
+    const mine = round("a", true);
+    await store.insert("code_rounds", mine);
+    await assert.rejects(store.insert("code_rounds", mine), { code: 11000 });
+    await assert.rejects(
+      store.insert("code_rounds", { ...mine, id: "another" }),
+      { code: 11000 },
+    );
+    await store.insert("code_rounds", {
+      ...mine,
+      id: "theirs",
+      ownerId: "b",
+    });
+  });
+
   test(`${name}: rounds and repo snapshots are saved`, async () => {
     const store = await open();
     const mine = round("a", true);
@@ -320,7 +617,9 @@ for (const [name, open] of stores) {
       expiresAt,
     });
     const saved = await store.get("repo_snapshots", mine.id);
-    assert.equal(new Date(saved!.expiresAt).getTime(), expiresAt.getTime());
+    // Stored as a date, or MongoDB would never expire it.
+    assert.ok(saved!.expiresAt instanceof Date);
+    assert.equal(saved!.expiresAt.getTime(), expiresAt.getTime());
     assert.equal(
       await store.remove("repo_snapshots", mine.id, { ownerId: "a" }),
       true,
@@ -360,6 +659,56 @@ test("a file saved by the old version still loads", async () => {
   }
 });
 
+test("a repo snapshot's expiry is still a date after a reload", async () => {
+  const folder = await mkdtemp(join(tmpdir(), "rounds-store-"));
+  try {
+    const file = join(folder, "data.json");
+    const expiresAt = new Date(Date.now() + 86400000);
+    await (
+      await new JsonStore(file).init()
+    ).insert("repo_snapshots", {
+      id: "round-a",
+      ownerId: "a",
+      data: "H4sIAAAA",
+      expiresAt,
+    });
+    const saved = await (
+      await new JsonStore(file).init()
+    ).get("repo_snapshots", "round-a");
+    assert.deepEqual(saved?.expiresAt, expiresAt);
+  } finally {
+    await rm(folder, { recursive: true, force: true });
+  }
+});
+
+test("a new limit of 0 turns that share off", async () => {
+  const off = limitsFrom({
+    AI_PRACTICE_DAILY_LIMIT: "0",
+    AI_CODE_DAILY_LIMIT: "0",
+    AI_WRITER_DAILY_LIMIT: "0",
+  });
+  assert.equal(off.globalDailyLimit, 0);
+  assert.equal(off.codeDailyLimit, 0);
+  assert.equal(off.writerDailyLimit, 0);
+  for (const value of ["", "  ", "abc", "-4", "2.5"])
+    assert.equal(limitsFrom({ AI_CODE_DAILY_LIMIT: value }).codeDailyLimit, 12);
+  assert.equal(
+    limitsFrom({
+      AI_PRACTICE_DAILY_LIMIT: "abc",
+      AI_GLOBAL_DAILY_LIMIT: "30",
+    }).globalDailyLimit,
+    30,
+  );
+  // The old name never turned anything off.
+  assert.equal(limitsFrom({ AI_GLOBAL_DAILY_LIMIT: "0" }).globalDailyLimit, 18);
+  const allowance = createAllowance(await new JsonStore().init(), {
+    ...limits,
+    ...off,
+  });
+  assert.equal(await allowance.startRound("a", day, true), "writer");
+  assert.equal(await allowance.startRound("a", day, false), "site");
+});
+
 test("daily limits default to 18, 12 and 16, and are read from the settings", () => {
   assert.deepEqual(limitsFrom({}), {
     globalDailyLimit: 18,
@@ -390,5 +739,4 @@ test("daily limits default to 18, 12 and 16, and are read from the settings", ()
       githubToken: "test-token",
     },
   );
-  assert.equal(limitsFrom({ AI_CODE_DAILY_LIMIT: "-4" }).codeDailyLimit, 1);
 });

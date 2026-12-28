@@ -11,14 +11,21 @@ import {
 export function limitsFrom(env: NodeJS.ProcessEnv) {
   const share = (value: string | undefined, fallback: number) =>
     Math.min(500, Math.max(1, Number(value) || fallback));
+  // For the new names, 0 closes the share.
+  const newShare = (value: string | undefined, fallback: number) => {
+    const given = value?.trim() ? Number(value) : NaN;
+    return Number.isInteger(given) && given >= 0
+      ? Math.min(500, given)
+      : fallback;
+  };
   return {
     // The live server still has the old name set.
-    globalDailyLimit: share(
-      env.AI_PRACTICE_DAILY_LIMIT || env.AI_GLOBAL_DAILY_LIMIT,
-      18,
+    globalDailyLimit: newShare(
+      env.AI_PRACTICE_DAILY_LIMIT,
+      share(env.AI_GLOBAL_DAILY_LIMIT, 18),
     ),
-    codeDailyLimit: share(env.AI_CODE_DAILY_LIMIT, 12),
-    writerDailyLimit: share(env.AI_WRITER_DAILY_LIMIT, 16),
+    codeDailyLimit: newShare(env.AI_CODE_DAILY_LIMIT, 12),
+    writerDailyLimit: newShare(env.AI_WRITER_DAILY_LIMIT, 16),
     writerBackup: env.WRITER_BACKUP === "true",
     githubToken: env.GITHUB_TOKEN?.trim() || undefined,
   };

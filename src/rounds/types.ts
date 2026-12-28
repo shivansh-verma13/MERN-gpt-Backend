@@ -61,8 +61,15 @@ export type CodeRound = {
   ratings: { n: number; good: boolean; reason: string | null }[];
   requestsUsed: number;
   spareLeft: number;
-  // Of the day's share: how many requests were set aside and how many were sent.
-  reserved: { day: string; amount: number; sent: number };
+  // What was set aside from the day's shares and how much of it was sent. The
+  // writer's requests have a share of their own.
+  reserved: {
+    day: string;
+    amount: number;
+    sent: number;
+    writerAmount: number;
+    writerSent: number;
+  };
   integrity: IntegrityEvent[];
   version: number;
   createdAt: string;

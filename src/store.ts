@@ -40,6 +40,11 @@ export class JsonStore implements Store {
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
       }
+      // JSON keeps a date as text.
+      for (const row of Object.values(this.rows.repo_snapshots)) {
+        const snapshot = row as Tables["repo_snapshots"];
+        snapshot.expiresAt = new Date(snapshot.expiresAt);
+      }
     }
     return this;
   }
@@ -79,7 +84,23 @@ export class JsonStore implements Store {
     );
   }
   async insert<K extends Table>(table: K, value: Tables[K]) {
-    if (this.rows[table][value.id]) throw new Error("Duplicate ID");
+    if (this.rows[table][value.id]) {
+      const error = new Error("Duplicate ID");
+      // The newer collections report it as MongoDB does.
+      if (["code_rounds", "repo_snapshots", "usage_counts"].includes(table))
+        Object.assign(error, { code: 11000 });
+      throw error;
+    }
+    if (table === "code_rounds") {
+      const { ownerId, createRequestId } = value as Tables["code_rounds"];
+      if (
+        (Object.values(this.rows.code_rounds) as Tables["code_rounds"][]).some(
+          (row) =>
+            row.ownerId === ownerId && row.createRequestId === createRequestId,
+        )
+      )
+        throw Object.assign(new Error("Duplicate request"), { code: 11000 });
+    }
     if (
       table === "users" &&
       Object.values(this.rows.users).some(

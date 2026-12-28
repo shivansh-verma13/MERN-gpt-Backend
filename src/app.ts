@@ -18,7 +18,13 @@ export type Config = {
   demo: boolean;
   mode: "demo" | "live";
   dailyLimit: number;
+  // The day's shares of AI requests for everyone. "global" is the share for
+  // practice and for rounds without code.
   globalDailyLimit?: number;
+  codeDailyLimit?: number;
+  writerDailyLimit?: number;
+  writerBackup?: boolean;
+  githubToken?: string;
   timeout: number;
   interviewGenerate?: InterviewGenerate;
   provider?: string;

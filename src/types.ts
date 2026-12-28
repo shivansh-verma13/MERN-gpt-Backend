@@ -1,4 +1,5 @@
 import type { Interview } from "./interview.js";
+import type { CodeRound, RepoSnapshot } from "./rounds/types.js";
 export type Source = {
   id: string;
   ownerId: string;
@@ -50,6 +51,13 @@ export type Session = {
   csrf: string;
 };
 export type Usage = { id: string; ownerId: string; day: string; count: number };
+// One named total for one day.
+export type UsageCount = {
+  id: string;
+  day: string;
+  name: string;
+  count: number;
+};
 export type Tables = {
   interviews: Interview;
   users: User;
@@ -57,6 +65,9 @@ export type Tables = {
   threads: Thread;
   sessions: Session;
   usage: Usage;
+  code_rounds: CodeRound;
+  repo_snapshots: RepoSnapshot;
+  usage_counts: UsageCount;
 };
 export type Table = keyof Tables;
 export interface Store {
@@ -80,5 +91,19 @@ export interface Store {
     query: Partial<Tables[K]>,
   ): Promise<boolean>;
   reserve(ownerId: string, day: string, limit: number): Promise<number>;
+  // Takes all of the amount or none of it, from the same totals as reserve.
+  reserveMany(
+    key: string,
+    period: string,
+    amount: number,
+    limit: number,
+  ): Promise<boolean>;
+  giveBack(key: string, period: string, amount: number): Promise<void>;
+  addCounts(day: string, counts: Record<string, number>): Promise<void>;
+  // Both days are included.
+  countsBetween(
+    from: string,
+    to: string,
+  ): Promise<{ day: string; counts: Record<string, number> }[]>;
   close(): Promise<void>;
 }

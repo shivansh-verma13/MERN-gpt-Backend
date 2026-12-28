@@ -2,7 +2,20 @@ import { MongoClient } from "mongodb";
 import type { Document, Filter } from "mongodb";
 import { mkdir, readFile, writeFile, rename } from "node:fs/promises";
 import { dirname } from "node:path";
-import type { Store, Table, Tables } from "./types.js";
+import type { Store, Table, Tables, UsageCount } from "./types.js";
+
+function byDay(rows: UsageCount[]) {
+  const days = new Map<string, Record<string, number>>();
+  for (const { day, name, count } of rows) {
+    const counts = days.get(day) ?? {};
+    counts[name] = count;
+    days.set(day, counts);
+  }
+  return [...days]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([day, counts]) => ({ day, counts }));
+}
+
 export class JsonStore implements Store {
   private rows: Record<Table, Record<string, unknown>> = {
     interviews: {},
@@ -11,6 +24,9 @@ export class JsonStore implements Store {
     threads: {},
     sessions: {},
     usage: {},
+    code_rounds: {},
+    repo_snapshots: {},
+    usage_counts: {},
   };
   private queue: Promise<void> = Promise.resolve();
   constructor(private file?: string) {}
@@ -123,6 +139,53 @@ export class JsonStore implements Store {
     await this.flush();
     return count + 1;
   }
+  // No await between the check and the write, so callers cannot overlap.
+  async reserveMany(
+    key: string,
+    period: string,
+    amount: number,
+    limit: number,
+  ) {
+    const id = key + ":" + period;
+    const current = this.rows.usage[id] as Tables["usage"] | undefined;
+    const count = current?.count ?? 0;
+    if (count + amount > limit) return false;
+    this.rows.usage[id] = {
+      id,
+      ownerId: key,
+      day: period,
+      count: count + amount,
+    };
+    await this.flush();
+    return true;
+  }
+  async giveBack(key: string, period: string, amount: number) {
+    const row = this.rows.usage[key + ":" + period] as
+      Tables["usage"] | undefined;
+    if (!row) return;
+    row.count = Math.max(0, row.count - amount);
+    await this.flush();
+  }
+  async addCounts(day: string, counts: Record<string, number>) {
+    for (const [name, by] of Object.entries(counts)) {
+      const id = day + ":" + name;
+      const row = this.rows.usage_counts[id] as UsageCount | undefined;
+      this.rows.usage_counts[id] = {
+        id,
+        day,
+        name,
+        count: (row?.count ?? 0) + by,
+      };
+    }
+    await this.flush();
+  }
+  async countsBetween(from: string, to: string) {
+    return byDay(
+      (Object.values(this.rows.usage_counts) as UsageCount[]).filter(
+        ({ day }) => day >= from && day <= to,
+      ),
+    );
+  }
   async close() {
     await this.queue;
   }
@@ -189,7 +252,7 @@ export class MongoStore implements Store {
         .deletedCount === 1
     );
   }
-  async reserve(ownerId: string, day: string, limit: number) {
+  private async usageRow(ownerId: string, day: string) {
     const id = ownerId + ":" + day;
     try {
       await this.collection("usage").updateOne(
@@ -200,12 +263,60 @@ export class MongoStore implements Store {
     } catch (e) {
       if ((e as { code?: number }).code !== 11000) throw e;
     }
+    return id;
+  }
+  async reserve(ownerId: string, day: string, limit: number) {
+    const id = await this.usageRow(ownerId, day);
     const result = await this.collection("usage").findOneAndUpdate(
       { id, count: { $lt: limit } },
       { $inc: { count: 1 } },
       { returnDocument: "after" },
     );
     return (result?.count as number) ?? -1;
+  }
+  async reserveMany(
+    key: string,
+    period: string,
+    amount: number,
+    limit: number,
+  ) {
+    const id = await this.usageRow(key, period);
+    const result = await this.collection("usage").findOneAndUpdate(
+      { id, count: { $lte: limit - amount } },
+      { $inc: { count: amount } },
+    );
+    return result !== null;
+  }
+  async giveBack(key: string, period: string, amount: number) {
+    await this.collection("usage").updateOne({ id: key + ":" + period }, [
+      { $set: { count: { $max: [0, { $subtract: ["$count", amount] }] } } },
+    ]);
+  }
+  // A row for each name, because a name with a dot cannot be a field name.
+  async addCounts(day: string, counts: Record<string, number>) {
+    for (const [name, by] of Object.entries(counts)) {
+      const id = day + ":" + name;
+      const add = () =>
+        this.collection("usage_counts").updateOne(
+          { id },
+          { $inc: { count: by }, $setOnInsert: { id, day, name } },
+          { upsert: true },
+        );
+      try {
+        await add();
+      } catch (e) {
+        // Another caller made the row first.
+        if ((e as { code?: number }).code !== 11000) throw e;
+        await add();
+      }
+    }
+  }
+  async countsBetween(from: string, to: string) {
+    return byDay(
+      (await this.collection("usage_counts")
+        .find({ day: { $gte: from, $lte: to } })
+        .toArray()) as unknown as UsageCount[],
+    );
   }
   async migrate() {
     const db = this.client.db(this.dbName);
@@ -216,6 +327,9 @@ export class MongoStore implements Store {
       "threads",
       "usage",
       "interviews",
+      "code_rounds",
+      "repo_snapshots",
+      "usage_counts",
     ])
       await db.collection(t).createIndex({ id: 1 }, { unique: true });
     await db.collection("users").createIndex({ email: 1 }, { unique: true });
@@ -237,6 +351,15 @@ export class MongoStore implements Store {
     await db
       .collection("interviews")
       .createIndex({ ownerId: 1, createRequestId: 1 }, { unique: true });
+    await db
+      .collection("code_rounds")
+      .createIndex({ ownerId: 1, createdAt: -1, id: 1 });
+    await db
+      .collection("code_rounds")
+      .createIndex({ ownerId: 1, createRequestId: 1 }, { unique: true });
+    await db
+      .collection("repo_snapshots")
+      .createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 });
     await db
       .collection("migrations")
       .updateOne(

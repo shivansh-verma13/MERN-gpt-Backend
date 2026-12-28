@@ -1,5 +1,7 @@
 import type { AgentModel, Budget } from "../code/agent.js";
-import type { CodeQuestion } from "../code/interviewer.js";
+import type { CheckedAnswer, CodeQuestion } from "../code/interviewer.js";
+import type { Ledger } from "../code/tools.js";
+import type { IntegrityEvent } from "../interview.js";
 
 export type Kind = "role" | "resume" | "code" | "connect";
 // The text of each is "" when not given.
@@ -27,6 +29,52 @@ export type Spend = {
   budget: Budget;
   spare: { left: number };
   signal: AbortSignal;
+};
+
+export type RoundStatus =
+  "reading" | "writing" | "planning" | "ready" | "completed" | "stopped";
+export type CodeRound = {
+  id: string;
+  ownerId: string;
+  createRequestId: string;
+  mode: "demo" | "live";
+  format: "text" | "audio" | "video" | "simulation";
+  input: RoundInput; // The résumé is already cleaned.
+  repo: { owner: string; name: string; sha: string; folder: string } | null;
+  status: RoundStatus;
+  stopReason: string | null;
+  beatAt: string;
+  steps: { text: string; at: string }[];
+  leads: unknown[] | null;
+  ledger: Ledger;
+  codeQuestions: CodeQuestion[];
+  questions: RoundQuestion[];
+  answers: {
+    n: number;
+    requestId: string;
+    answer: string;
+    checked: CheckedAnswer | null;
+    coaching: Coaching | null;
+    at: string;
+  }[];
+  reports: { n: number; claim: number; at: string }[];
+  ratings: { n: number; good: boolean; reason: string | null }[];
+  requestsUsed: number;
+  spareLeft: number;
+  // Of the day's share: how many requests were set aside and how many were sent.
+  reserved: { day: string; amount: number; sent: number };
+  integrity: IntegrityEvent[];
+  version: number;
+  createdAt: string;
+  updatedAt: string;
+};
+// A repo's text while its round needs it: the id is the round's, the data is
+// gzip as base64.
+export type RepoSnapshot = {
+  id: string;
+  ownerId: string;
+  data: string;
+  expiresAt: Date;
 };
 
 // The three questions of a round. A job description changes what is asked, not this.

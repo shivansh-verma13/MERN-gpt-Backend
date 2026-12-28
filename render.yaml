@@ -27,11 +27,19 @@ services:
         value: https://shivansh-interview-lab.netlify.app
       - key: AI_DAILY_LIMIT
         value: "10"
-      - key: AI_GLOBAL_DAILY_LIMIT
-        value: "30"
+      - key: AI_PRACTICE_DAILY_LIMIT
+        value: "18"
+      - key: AI_CODE_DAILY_LIMIT
+        value: "12"
+      - key: AI_WRITER_DAILY_LIMIT
+        value: "16"
+      - key: WRITER_BACKUP
+        value: "false"
       - key: AI_TIMEOUT_MS
         value: "20000"
       - key: PROXY_SECRET
+        sync: false
+      - key: GITHUB_TOKEN
         sync: false
       - key: GEMINI_API_KEY
         sync: false

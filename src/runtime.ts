@@ -8,6 +8,22 @@ import {
   openAIInterviewProvider,
 } from "./interview-provider.js";
 
+export function limitsFrom(env: NodeJS.ProcessEnv) {
+  const share = (value: string | undefined, fallback: number) =>
+    Math.min(500, Math.max(1, Number(value) || fallback));
+  return {
+    // The live server still has the old name set.
+    globalDailyLimit: share(
+      env.AI_PRACTICE_DAILY_LIMIT || env.AI_GLOBAL_DAILY_LIMIT,
+      18,
+    ),
+    codeDailyLimit: share(env.AI_CODE_DAILY_LIMIT, 12),
+    writerDailyLimit: share(env.AI_WRITER_DAILY_LIMIT, 16),
+    writerBackup: env.WRITER_BACKUP === "true",
+    githubToken: env.GITHUB_TOKEN?.trim() || undefined,
+  };
+}
+
 export async function initializeRuntime(serverless = false) {
   if (serverless && process.env.STORE !== "mongo")
     throw new Error("Serverless deployment requires MongoDB storage.");
@@ -51,10 +67,7 @@ export async function initializeRuntime(serverless = false) {
     Math.max(1000, Number(process.env.AI_TIMEOUT_MS) || 25000),
   );
   const app = createApp(store, {
-    globalDailyLimit: Math.min(
-      500,
-      Math.max(1, Number(process.env.AI_GLOBAL_DAILY_LIMIT) || 30),
-    ),
+    ...limitsFrom(process.env),
     webRoot:
       !serverless && process.env.WEB_DIST
         ? resolve(process.env.WEB_DIST)

@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { MongoMemoryServer } from "mongodb-memory-server";
+import { MongoClient } from "mongodb";
 import { demoPlan } from "../src/interview.js";
 import type { Interview, Profile } from "../src/interview.js";
 import { MongoStore } from "../src/store.js";
@@ -179,6 +180,68 @@ test("production with live AI and no proxy secret says so once at start", async 
     for (const [key, value] of previous)
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
+    await server.stop();
+  }
+});
+
+test("MongoDB adds the round collections beside existing data, safely every time", async () => {
+  const server = await MongoMemoryServer.create({
+    binary: { version: "7.0.14" },
+  });
+  const client = new MongoClient(server.getUri());
+  const store = await new MongoStore(
+    server.getUri(),
+    "interview_lab_rounds",
+  ).init();
+  try {
+    const db = client.db("interview_lab_rounds");
+    // What the previous version leaves behind.
+    await db
+      .collection("usage")
+      .createIndex({ ownerId: 1, day: 1 }, { unique: true });
+    await db.collection("usage").insertOne({
+      id: "__provider_budget:2026-10-04",
+      ownerId: "__provider_budget",
+      day: "2026-10-04",
+      count: 28,
+    });
+    await store.migrate();
+    await store.migrate();
+    const indexes = async (name: string) =>
+      (await db.collection(name).indexes())
+        .filter((index) => index.name !== "_id_")
+        .map(({ key, unique, expireAfterSeconds }) => ({
+          key,
+          unique,
+          expireAfterSeconds,
+        }));
+    const index = (
+      key: Record<string, number>,
+      unique?: boolean,
+      expireAfterSeconds?: number,
+    ) => ({ key, unique, expireAfterSeconds });
+    assert.deepEqual(await indexes("code_rounds"), [
+      index({ id: 1 }, true),
+      index({ ownerId: 1, createdAt: -1, id: 1 }),
+      index({ ownerId: 1, createRequestId: 1 }, true),
+    ]);
+    assert.deepEqual(await indexes("repo_snapshots"), [
+      index({ id: 1 }, true),
+      index({ expiresAt: 1 }, undefined, 0),
+    ]);
+    assert.deepEqual(await indexes("usage_counts"), [index({ id: 1 }, true)]);
+    assert.equal(
+      await store.reserveMany("__provider_budget", "2026-10-04", 5, 30),
+      false,
+    );
+    // The previous version's own call still works on the same row.
+    assert.equal(
+      await store.reserve("__provider_budget", "2026-10-04", 30),
+      29,
+    );
+  } finally {
+    await client.close();
+    await store.close();
     await server.stop();
   }
 });

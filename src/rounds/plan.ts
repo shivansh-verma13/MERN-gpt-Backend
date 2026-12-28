@@ -1,0 +1,203 @@
+import { z } from "zod";
+import { Rejected, type CodeQuestion } from "../code/interviewer.js";
+import type { ToolDefinition } from "../code/tools.js";
+import { ask, parse } from "./ask.js";
+import { removeContacts } from "./redact.js";
+import {
+  kindsFor,
+  type Kind,
+  type RoundInput,
+  type RoundQuestion,
+  type Spend,
+} from "./types.js";
+
+export type { Spend };
+
+// Short enough to be read aloud.
+const MAX_QUESTION = 300;
+
+type Written = Exclude<Kind, "code">;
+
+// A round of role questions asks one of each. A single one is about judgement.
+const ROLE_STYLES = [
+  "one technical or practical question about doing the work of the role",
+  "one question on judgement: a realistic situation in the role where there is a choice to make",
+  "one question on past behaviour: something the person did, and what came of it",
+];
+const BRIEFS = {
+  resume:
+    "one question about work the résumé says the person did: what they did, decided or learned",
+  connect:
+    "one question that connects something the résumé says to the code described here: ask how the code does it, without suggesting that the résumé is wrong",
+};
+
+const SYSTEM = `You are an experienced interviewer, preparing to interview someone for a job. The job can be any kind of work. Write the questions you are asked for, in that order, and submit them with submit_plan.
+
+Rules:
+- Each question is at most ${MAX_QUESTION} characters, in plain English, and asks one thing.
+- All questions are different, from each other and from any already asked.
+- Fit the questions to the role. Don't assume what field it is in.
+- Never suggest that something the person says about themselves is untrue.
+- A quote is copied character for character from the résumé or job description, a short part of one line. Never quote "[removed]" on its own.`;
+
+const submitPlan: ToolDefinition = {
+  name: "submit_plan",
+  description: "Submit the interview questions, in the order asked for.",
+  schema: z.toJSONSchema(
+    z.object({
+      questions: z.array(
+        z.object({
+          text: z.string().describe("The question."),
+          quote: z
+            .string()
+            .nullish()
+            .describe(
+              "Exact words from the résumé or job description, where one is asked for.",
+            ),
+        }),
+      ),
+    }),
+  ),
+};
+
+const planInput = z.object({
+  questions: z.array(
+    z.object({ text: z.string(), quote: z.string().nullish() }),
+  ),
+});
+
+// What a question must quote from.
+function sourceFor(kind: Written, job: string) {
+  if (kind !== "role") return "resume" as const;
+  return job.trim() ? ("job" as const) : null;
+}
+
+const NAMES = { resume: "résumé", job: "job description" };
+
+const same = (text: string) =>
+  text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+
+export async function planQuestions(
+  input: RoundInput,
+  code: CodeQuestion[],
+  spend: Spend,
+): Promise<RoundQuestion[]> {
+  const kinds = kindsFor(input);
+  // Here, so that no caller can forget.
+  const resume = removeContacts(input.resume);
+  const { role, job } = input;
+
+  const needed = kinds.filter((kind) => kind === "code").length;
+  if (code.length < needed)
+    throw new Error(`This round needs ${needed} code questions.`);
+  const used = code.slice(0, needed);
+
+  const wanted = kinds.filter((kind) => kind !== "code");
+  const allRole = wanted.length === ROLE_STYLES.length;
+  const briefs = wanted.map((kind, i) => {
+    const what = kind === "role" ? ROLE_STYLES[allRole ? i : 1] : BRIEFS[kind];
+    const from = sourceFor(kind, job);
+    const quote =
+      from === "job"
+        ? " Name something the job description asks for, and quote it."
+        : from === "resume"
+          ? " Quote the words of the résumé it is about."
+          : " No quote.";
+    return `${i + 1}. Write ${what}.${quote}`;
+  });
+
+  const written = await ask({
+    spend,
+    system: SYSTEM,
+    what: `Write these questions:\n${briefs.join("\n")}\nBelow is the material to write them from.`,
+    data: {
+      role,
+      ...(job.trim() && { job }),
+      ...(resume.trim() && { resume }),
+      ...(used.length && { alreadyAsked: used.map(({ text }) => text) }),
+      ...(code.length > needed && {
+        otherCode: code.slice(needed).map(({ text, facts, basis }) => ({
+          question: text,
+          facts,
+          quotes: basis.map(({ path, quote }) => ({ path, quote })),
+        })),
+      }),
+    },
+    submit: submitPlan,
+    accept(args) {
+      const { questions } = parse(planInput, args);
+      const reasons: string[] = [];
+      const seen = new Set(used.map(({ text }) => same(text)));
+      const read = wanted.map((kind, i) => {
+        const fail = (reason: string) =>
+          reasons.push(`Question ${i + 1}: ${reason}`);
+        const text = questions[i]?.text.trim() ?? "";
+        const from = sourceFor(kind, job);
+        const quote = questions[i]?.quote ?? "";
+        if (!same(text)) fail("it is missing");
+        else if (text.length > MAX_QUESTION)
+          fail(`it is longer than ${MAX_QUESTION} characters`);
+        else if (seen.has(same(text))) fail("it repeats another question");
+        seen.add(same(text));
+        if (from) {
+          const source = from === "job" ? job : resume;
+          if (!same(quote.replaceAll("[removed]", "")))
+            fail(`it needs a quote from the ${NAMES[from]}`);
+          else if (!source.includes(quote))
+            fail(`its quote is not exact words from the ${NAMES[from]}`);
+        }
+        return { kind, text, about: from && { from, quote } };
+      });
+      if (reasons.length)
+        throw new Rejected(
+          ["Fix these and send every question again.", ...reasons].join("\n"),
+        );
+      return read;
+    },
+  });
+
+  let nextCode = 0;
+  let nextWritten = 0;
+  return kinds.map((kind, i) => {
+    const n = i + 1;
+    if (kind === "code") {
+      const question = used[nextCode++];
+      return { n, kind, text: question.text, about: null, code: question };
+    }
+    const { text, about } = written[nextWritten++];
+    return {
+      n,
+      kind,
+      text,
+      about,
+      // Its answer is checked against the code, with no lines chosen beforehand.
+      code:
+        kind === "connect"
+          ? {
+              id: "connect",
+              topic: "other",
+              text,
+              basis: [],
+              facts: [],
+              flow: [],
+            }
+          : null,
+    };
+  });
+}
+
+// For a round with no AI. These have to suit any job.
+export function plainQuestions(role: string): RoundQuestion[] {
+  const name = role.trim();
+  return [
+    `Walk me through a task that is central to the ${name} role. How would you do it, and how would you know it went well?`,
+    `In the ${name} role, two urgent things need you at once. How do you decide what comes first, and whom do you tell?`,
+    `Tell me about a time something went wrong in work that matters for the ${name} role. What did you do, and what came of it?`,
+  ].map((text, i) => ({
+    n: i + 1,
+    kind: "role",
+    text,
+    about: null,
+    code: null,
+  }));
+}

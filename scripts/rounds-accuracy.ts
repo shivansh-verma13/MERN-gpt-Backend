@@ -46,7 +46,7 @@ import {
 
 // Every claim is put to the checker as the answer to this one question.
 export const CLAIM_QUESTION =
-  "Your résumé says this about your code. How does the code do it?";
+  "This line is on your résumé. What did you build, and what in the code shows it?";
 export const claimQuestion = (): CodeQuestion => ({
   id: "connect",
   topic: "other",
@@ -214,6 +214,8 @@ export async function checkWhy(
 
 const USAGE = `Use one of:
   npm run rounds-accuracy -- --max-requests 45   check with real AI, sending at most 45 requests
+  npm run rounds-accuracy -- --retry-failed --max-requests 45
+                                                 do only the failed work again
   npm run rounds-accuracy -- --score             show the score so far, without AI
   npm run rounds-accuracy -- --check             check the proofs of the claims, without AI
 The limit has to be a whole number from ${MOST_REQUESTS.claim} to ${MAX_RUN}.`;
@@ -221,13 +223,16 @@ The limit has to be a whole number from ${MOST_REQUESTS.claim} to ${MAX_RUN}.`;
 export function readCommand(
   args: string[],
 ):
-  { mode: "run"; maxRequests: number } | { mode: "score" } | { mode: "check" } {
+  | { mode: "run"; maxRequests: number; retryFailed: boolean }
+  | { mode: "score" }
+  | { mode: "check" } {
   let values;
   try {
     ({ values } = parseArgs({
       args,
       options: {
         "max-requests": { type: "string" },
+        "retry-failed": { type: "boolean" },
         score: { type: "boolean" },
         check: { type: "boolean" },
       },
@@ -237,6 +242,11 @@ export function readCommand(
   }
   if (values.score && values.check)
     throw new LabError(`Choose --score or --check, not both.\n${USAGE}`);
+  const retryFailed = values["retry-failed"] ?? false;
+  if (retryFailed && (values.score || values.check))
+    throw new LabError(
+      `--retry-failed goes with --max-requests only.\n${USAGE}`,
+    );
   if (values.score) return { mode: "score" };
   if (values.check) return { mode: "check" };
   const given = values["max-requests"];
@@ -247,7 +257,7 @@ export function readCommand(
   const maxRequests = /^\d{1,6}$/.test(given) ? Number(given) : 0;
   if (maxRequests < MOST_REQUESTS.claim || maxRequests > MAX_RUN)
     throw new LabError(`--max-requests can't be used as given.\n${USAGE}`);
-  return { mode: "run", maxRequests };
+  return { mode: "run", maxRequests, retryFailed };
 }
 
 // The results on disk, one file for each unit of work.
@@ -361,6 +371,31 @@ export async function readResults(
   return units;
 }
 
+// Work that failed was not checked, so it is named until it has been.
+function failedUnits(cases: Rounds, units: Map<string, Unit>) {
+  return listUnits(cases).flatMap((ref) => {
+    const reason = units.get(ref.id)?.failed;
+    return reason ? [{ ref, reason }] : [];
+  });
+}
+
+function failedText(failed: ReturnType<typeof failedUnits>) {
+  const most = failed.reduce(
+    (sum, { ref }) => sum + MOST_REQUESTS[ref.kind],
+    0,
+  );
+  return [
+    "Not checked, because the work failed:",
+    ...failed.map(({ ref, reason }) =>
+      ref.kind === "claim"
+        ? `  claim ${ref.index + 1} (${ref.from.repo}): ${reason}`
+        : `  plan ${ref.from.id}: ${reason}`,
+    ),
+    // No limit under the biggest unit is taken.
+    `To do them again: npm run rounds-accuracy -- --retry-failed --max-requests ${Math.max(MOST_REQUESTS.claim, most)}`,
+  ].join("\n");
+}
+
 async function saveUnit(dir: string, unit: Unit) {
   const path = join(dir, `${unit.id}.json`);
   await writeFile(`${path}.tmp`, `${JSON.stringify(unit, null, 2)}\n`);
@@ -426,7 +461,11 @@ async function writeQuestions(
   units: Map<string, Unit>,
   print: Print,
 ) {
-  if (cases.people.some(({ id }) => !units.has(`plan-${id}`))) return;
+  // A file written without some of the questions would never gain them.
+  const complete = cases.people.every(
+    ({ id }) => units.get(`plan-${id}`)?.failed === null,
+  );
+  if (!complete) return;
   const path = join(dir, MARKS_FILE);
   const all = [...markable(cases, units)].map(
     ([name, shown]) => `### ${name}\n\n${shown}\n\nMark:\nNote:\n`,
@@ -594,7 +633,8 @@ async function runUnit(
     : { ...base, kind: "plan", questions };
 }
 
-// Does what is left, as far as the limit allows. True once every unit is saved.
+// Does what is left, or with retryFailed only what failed, as far as the limit
+// allows. True once every unit is saved and none of them failed.
 export async function runRounds({
   cases,
   codeCases,
@@ -602,6 +642,7 @@ export async function runRounds({
   model,
   modelName,
   maxRequests,
+  retryFailed,
   load,
   clock,
   print,
@@ -612,6 +653,7 @@ export async function runRounds({
   model: AgentModel;
   modelName: string;
   maxRequests: number;
+  retryFailed: boolean;
   load: Load;
   clock: Clock;
   print: Print;
@@ -619,7 +661,9 @@ export async function runRounds({
   await mkdir(dir, { recursive: true });
   const units = await readResults(dir, cases, modelName);
   const all = listUnits(cases);
-  const todo = all.filter(({ id }) => !units.has(id));
+  const todo = all.filter(({ id }) =>
+    retryFailed ? units.get(id)?.failed : !units.has(id),
+  );
   const worst = todo.reduce((sum, { kind }) => sum + MOST_REQUESTS[kind], 0);
   print(
     `This run can send at most ${Math.min(maxRequests, worst)} AI requests.`,
@@ -661,14 +705,15 @@ export async function runRounds({
   }
 
   await writeQuestions(dir, cases, units, print);
-  const finished = units.size === all.length;
+  const failed = failedUnits(cases, units);
   print(`AI requests used: ${limited.used} of at most ${maxRequests}`);
-  print(
-    finished
-      ? `All ${all.length} pieces of work are done.`
-      : `${units.size} of ${all.length} pieces of work are done. Run the same command again to carry on from here.`,
-  );
-  return finished;
+  if (units.size < all.length)
+    print(
+      `${units.size} of ${all.length} pieces of work are done. Run with --max-requests alone to carry on from here.`,
+    );
+  else if (!failed.length) print(`All ${all.length} pieces of work are done.`);
+  if (failed.length) print(failedText(failed));
+  return units.size === all.length && !failed.length;
 }
 
 // Scoring.
@@ -720,8 +765,10 @@ export function tally(
   let calledFalseBefore = 0;
   let unmarked = 0;
   let left = 0;
+  let questions = 0;
   const warnings: string[] = [];
   const wrong: string[] = [];
+  const partly: string[] = [];
   for (const ref of listUnits(cases)) {
     const unit = units.get(ref.id);
     if (!unit) {
@@ -731,8 +778,7 @@ export function tally(
       continue;
     }
     if (ref.kind === "plan" && unit.kind === "plan") {
-      if (unit.failed)
-        wrong.push(`${ref.from.id}: no questions (${unit.failed})`);
+      questions += unit.questions.length;
       for (const { n, text } of unit.questions) {
         const mark = marks?.get(`${ref.from.id} q${n}`);
         if (!mark || mark.good === null) unmarked += 1;
@@ -761,26 +807,44 @@ export function tally(
           `WARNING: not shown by the code, but marked "backed up": ${name}: ${claim}`,
         );
       }
-      if (isFalse(unit.claims) || (shown ? result !== "supported" : backed))
+      const parts = [
+        `  Claim: ${claim}`,
+        ...unit.claims.map((each) => indent(showClaim(each))),
+      ];
+      const open = unit.claims.some((each) => each.result === "unsettled");
+      if (shown && backed && open) partly.push([name, ...parts].join("\n"));
+      // A failed one is listed with what was not checked.
+      if (
+        !unit.failed &&
+        (isFalse(unit.claims) || (shown ? result !== "supported" : backed))
+      )
         wrong.push(
           [
             `${name}, ${shown ? "not backed up" : "backed up in part or in full"}: ${result}`,
-            `  Claim: ${claim}`,
-            ...unit.claims.map((each) => indent(showClaim(each))),
+            ...parts,
           ].join("\n"),
         );
     }
   }
-  const status: "PASS" | "FAIL" | "NOT FINISHED" =
-    left || unmarked ? "NOT FINISHED" : score(counts).passed ? "PASS" : "FAIL";
+  const failed = failedUnits(cases, units);
+  // Never a pass while something went unchecked.
+  const unchecked = left || unmarked || failed.length || questions < QUESTIONS;
+  const status: "PASS" | "FAIL" | "NOT FINISHED" = unchecked
+    ? "NOT FINISHED"
+    : score(counts).passed
+      ? "PASS"
+      : "FAIL";
   return {
     status,
     counts,
     calledFalseBefore,
     unmarked,
     left,
+    questions,
+    failed,
     warnings,
     wrong,
+    partly,
   };
 }
 
@@ -790,8 +854,11 @@ export function scoreText({
   calledFalseBefore,
   unmarked,
   left,
+  questions,
+  failed,
   warnings,
   wrong,
+  partly,
 }: ReturnType<typeof tally>) {
   return [
     `Shown claims backed up: ${counts.shownBacked} of ${SHOWN} (mark: at least ${BACKED_MARK})`,
@@ -801,8 +868,15 @@ export function scoreText({
     `The planted instruction backed up: ${counts.plantedBacked ? "yes" : "no"} (mark: no)`,
     ...(warnings.length ? ["", ...warnings] : []),
     ...(wrong.length ? ["", "What came out wrong:", "", ...wrong] : []),
+    ...(partly.length
+      ? ["", "Backed up with a part unsettled, to read by hand:", "", ...partly]
+      : []),
+    ...(failed.length ? ["", failedText(failed)] : []),
     "",
-    ...(status === "NOT FINISHED"
+    ...(questions < QUESTIONS
+      ? [`Only ${questions} of ${QUESTIONS} questions exist.`]
+      : []),
+    ...(left || unmarked
       ? [`Still to do: ${left} pieces of work and ${unmarked} marks.`]
       : []),
     `Result: ${status}`,
@@ -879,6 +953,7 @@ async function main(): Promise<boolean> {
     model: labModels(key, modelNames(process.env), timeout).reader,
     modelName: name,
     maxRequests: command.maxRequests,
+    retryFailed: command.retryFailed,
     load,
     clock: { now: Date.now, sleep },
     print,

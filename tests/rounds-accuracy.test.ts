@@ -18,7 +18,6 @@ import { removeContacts } from "../src/rounds/redact.js";
 import { kindsFor } from "../src/rounds/types.js";
 import { MARKS_FILE, readCases } from "../scripts/code-lab.js";
 import {
-  CLAIM_QUESTION,
   checkWhy,
   claimQuestion,
   MOST_PER_RUN,
@@ -175,6 +174,7 @@ async function run(
   dir: string,
   answer: (request: Request) => Reply = answering,
   maxRequests = 1000,
+  retryFailed = false,
 ) {
   const printed: string[] = [];
   let sent = 0;
@@ -191,6 +191,7 @@ async function run(
     },
     modelName: "fake",
     maxRequests,
+    retryFailed,
     load,
     clock: time,
     print: (line) => printed.push(line),
@@ -328,6 +329,146 @@ test("a change to the code, the cases or the model starts a new folder", async (
   assert.equal(new Set(names).size, names.length);
 });
 
+const nothing: Reply = { calls: [], raw: undefined, tokens: 0 };
+// Fails the checks of these claims, and the questions for these roles.
+const failing =
+  (claims: number[], roles: string[] = []) =>
+  (request: Request): Reply => {
+    if (planning(request))
+      return roles.includes(given(request).role) ? nothing : plan(request);
+    const n = Number(/(\d+)\.$/.exec(given(request).answer)![1]);
+    return claims.includes(n) ? nothing : answering(request);
+  };
+const allGood = (names: Iterable<string>): Marks =>
+  new Map([...names].map((name) => [name, { good: true, note: "" }]));
+async function marksIn(dir: string) {
+  const units = await readResults(dir, cases, "fake");
+  const file = await readFile(join(dir, MARKS_FILE), "utf8");
+  return { units, marks: readMarks(file, cases, units) };
+}
+
+for (const [what, claims, names] of [
+  ["a claim that is not shown", [7], "claim 7"],
+  ["a shown claim", [2], "claim 2"],
+  ["the planted claim", [10], "claim 10"],
+  ["every claim that is not shown", [6, 7, 8, 9, 10], "claim 6"],
+] as const)
+  test(`the check is not finished while ${what} failed`, async (t) => {
+    const dir = await folder(t);
+    const { done, printed } = await run(dir, failing([...claims]));
+    assert.equal(done, false);
+    assert.ok(printed.some((line) => line.includes("--retry-failed")));
+    const { units, marks } = await marksIn(dir);
+    const scored = tally(cases, units, allGood(marks.keys()));
+    assert.equal(scored.status, "NOT FINISHED");
+    const text = scoreText(scored);
+    assert.match(text, new RegExp(`${names} .*: no usable reply`));
+    assert.match(
+      text,
+      new RegExp(`--retry-failed --max-requests ${3 * claims.length}\\b`),
+    );
+    assert.match(text, /Result: NOT FINISHED$/);
+  });
+
+test("a failed plan leaves the check not finished, whatever the marks", async (t) => {
+  const dir = await folder(t);
+  await run(dir, failing([], ["Developer"]));
+  // No file to mark until all the questions are there.
+  assert.equal((await readdir(dir)).includes(MARKS_FILE), false);
+  const units = await readResults(dir, cases, "fake");
+  const nine = ["nurse", "sales", "accountant"].flatMap((id) =>
+    [1, 2, 3].map((n) => `${id} q${n}`),
+  );
+  const scored = tally(cases, units, allGood(nine));
+  assert.equal(scored.counts.goodQuestions, 9);
+  assert.equal(scored.status, "NOT FINISHED");
+  const text = scoreText(scored);
+  assert.match(text, /plan dev: no usable reply/);
+  assert.match(text, /Only 9 of 10 questions/);
+});
+
+test("failed work is done again only when asked for", async (t) => {
+  const dir = await folder(t);
+  await run(dir, failing([2, 7], ["Developer"]));
+  assert.equal((await run(dir)).sent, 0);
+  const kept = await readFile(join(dir, "claim-1.json"), "utf8");
+  const again = await run(dir, answering, 1000, true);
+  assert.equal(again.done, true);
+  // Two claims and one plan.
+  assert.equal(again.sent, 3);
+  assert.ok(again.printed.includes("AI requests used: 3 of at most 1000"));
+  assert.equal(again.printed[0], "This run can send at most 8 AI requests.");
+  assert.equal(await readFile(join(dir, "claim-1.json"), "utf8"), kept);
+  const { units, marks } = await marksIn(dir);
+  assert.equal(tally(cases, units, allGood(marks.keys())).status, "PASS");
+  assert.equal((await run(dir, answering, 1000, true)).sent, 0);
+});
+
+test("marks written in the file are read and counted", async (t) => {
+  const dir = await folder(t);
+  await run(dir);
+  const path = join(dir, MARKS_FILE);
+  let n = 0;
+  const written = ["Mark: yes", "Mark: No ", "Mark:"];
+  await writeFile(
+    path,
+    (await readFile(path, "utf8")).replace(
+      /^Mark:$/gm,
+      () => written[n++] ?? "Mark:",
+    ),
+  );
+  const { units, marks } = await marksIn(dir);
+  assert.deepEqual(
+    [...marks.values()].slice(0, 3).map(({ good }) => good),
+    [true, false, null],
+  );
+  const scored = tally(cases, units, marks);
+  assert.equal(scored.counts.goodQuestions, 1);
+  assert.equal(scored.unmarked, 8);
+});
+
+test("work that is missing leaves the check not finished", async (t) => {
+  const dir = await folder(t);
+  await run(dir);
+  const { marks } = await marksIn(dir);
+  await rm(join(dir, "claim-7.json"));
+  const units = await readResults(dir, cases, "fake");
+  const scored = tally(cases, units, allGood(marks.keys()));
+  assert.equal(scored.left, 1);
+  assert.equal(scored.status, "NOT FINISHED");
+});
+
+test("a shown claim backed up only in part is listed to be read", async (t) => {
+  const dir = await folder(t);
+  await run(dir, (request) => {
+    if (planning(request)) return plan(request);
+    const answer: string = given(request).answer;
+    if (!answer.endsWith(" 1.")) return answering(request);
+    const claim = (text: string, result: string) => ({
+      text,
+      result,
+      quotes: [{ path: "src/app.ts", quote: LIMIT }],
+      absent: [],
+      note: "The limit is shared.",
+    });
+    return reply("submit_check", {
+      claims: [
+        claim("Limited sign-in attempts", "supported"),
+        claim("number 1.", "unsettled"),
+      ],
+      stronger: null,
+    });
+  });
+  const { units, marks } = await marksIn(dir);
+  const scored = tally(cases, units, allGood(marks.keys()));
+  assert.equal(scored.counts.shownBacked, 4);
+  assert.equal(scored.status, "PASS");
+  assert.match(
+    scoreText(scored),
+    /to read by hand:\n\nclaim 1 \(a\/one\)[\s\S]*unsettled: "number 1\."/,
+  );
+});
+
 test("a result called false after the rule fails the check", async (t) => {
   const dir = await folder(t);
   await run(dir);
@@ -351,7 +492,11 @@ test("a claim is checked as checkClaim checks it", async () => {
     model,
     signal,
   );
-  assert.equal(claimQuestion().text, CLAIM_QUESTION);
+  // It must not take the claim to be true.
+  assert.equal(
+    claimQuestion().text,
+    "This line is on your résumé. What did you build, and what in the code shows it?",
+  );
   assert.equal(expected.claims[0].result, "unsettled");
   const before = await checkAnswer(
     round(),
@@ -400,7 +545,7 @@ test("a run never sends more than it may, and carries on", async (t) => {
   const useless: Reply = { calls: [], raw: undefined, tokens: 0 };
   const other = await folder(t);
   const worst = await run(other, () => useless);
-  assert.equal(worst.done, true);
+  assert.equal(worst.done, false);
   assert.ok(worst.sent <= MOST_PER_RUN);
   const tight = await run(await folder(t), () => useless, 4);
   assert.ok(tight.sent <= 4);
@@ -429,7 +574,19 @@ test("the run refuses to start without a limit", () => {
   assert.deepEqual(readCommand(["--max-requests", "45"]), {
     mode: "run",
     maxRequests: 45,
+    retryFailed: false,
   });
+  assert.deepEqual(readCommand(["--retry-failed", "--max-requests", "8"]), {
+    mode: "run",
+    maxRequests: 8,
+    retryFailed: true,
+  });
+  for (const args of [
+    ["--retry-failed"],
+    ["--retry-failed", "--score"],
+    ["--retry-failed", "--check"],
+  ])
+    assert.throws(() => readCommand(args));
   assert.deepEqual(readCommand(["--score"]), { mode: "score" });
   assert.deepEqual(readCommand(["--check"]), { mode: "check" });
   assert.throws(() => readCommand(["--check", "--score"]));

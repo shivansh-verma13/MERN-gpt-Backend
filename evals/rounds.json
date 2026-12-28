@@ -101,7 +101,7 @@
       "claim": "Built automatic rollback on Cloudflare Workers: after three failed health checks in a row, traffic goes back to a verified baseline release.",
       "shown": true,
       "why": {
-        "note": "A cron trigger runs the health check, and worker/auto-rollback.js switches to the baseline after three failures, once the baseline is healthy.",
+        "note": "A cron trigger calls scheduled() in worker/index.js, which runs the check in worker/auto-rollback.js. It counts failures in a row and switches to the baseline at three, once the baseline is healthy.",
         "lines": [
           {
             "path": "wrangler.jsonc",
@@ -114,6 +114,14 @@
           {
             "path": "worker/auto-rollback.js",
             "quote": "     SELECT revision + 1, 'baseline', 'system:health-check',"
+          },
+          {
+            "path": "worker/auto-rollback.js",
+            "quote": "       failures = CASE WHEN ? OR NOT ? THEN 0\n                       WHEN revision = ? AND minute = ? THEN MIN(failures + 1, 3)\n                       ELSE 1 END,"
+          },
+          {
+            "path": "worker/index.js",
+            "quote": " async scheduled(event,env,ctx){\n  if(Date.now()-event.scheduledTime>=60000)return;\n  const raw=request=>currentApp(request,env);\n  let result=await checkRelease(env,raw,event.scheduledTime);"
           }
         ],
         "absent": []
@@ -134,7 +142,7 @@
       "claim": "Built account recovery with one-time codes, where resetting a password with a code also signs the account out on every device.",
       "shown": true,
       "why": {
-        "note": "public-auth/auth-store.js changes the password, deletes the recovery codes and deletes all of the account's sessions together.",
+        "note": "public-auth/auth.js hashes the typed code, and public-auth/auth-store.js refuses it unless it is saved for the account. It then changes the password, deletes the recovery codes and deletes all of the account's sessions together.",
         "lines": [
           {
             "path": "public-auth/auth-store.js",
@@ -143,6 +151,22 @@
           {
             "path": "public-auth/auth-store.js",
             "quote": "  const revokeAll = db.prepare(\"DELETE FROM sessions WHERE id=?\");"
+          },
+          {
+            "path": "public-auth/auth-store.js",
+            "quote": "  const recoveryGet = db.prepare(\"SELECT 1 FROM recovery_codes WHERE owner=? AND digest=?\");"
+          },
+          {
+            "path": "public-auth/auth-store.js",
+            "quote": "        if (!current || !recoveryGet.get(current.id,digest)) return false;"
+          },
+          {
+            "path": "public-auth/auth.js",
+            "quote": "const recoveryDigest = (code) => hash(\"videomeet-recovery-v1:\" + code);"
+          },
+          {
+            "path": "public-auth/auth.js",
+            "quote": "    if (!await store.resetWithRecoveryCode(username.toLowerCase(), recoveryDigest(normalized), salt, expected)) {"
           }
         ],
         "absent": []

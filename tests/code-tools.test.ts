@@ -381,6 +381,7 @@ const escaped: [string, string, number, number][] = [
   ["escaped double quotes", KEY.replaceAll('"', '\\"'), 1, 1],
   ["escaped quotes and line breaks", twice(`${KEY}\n${JOIN}`), 1, 2],
   ["an escaped tab and backslash", twice(`${JOIN}\n${SEND}`), 2, 3],
+  ["an escaped line break at the end", `${KEY}\\n`, 1, 1],
   ["a real backslash, quoted exactly", JOIN, 2, 2],
   ["a real backslash in an escaped quote", twice(`${KEY}\n${JOIN}`), 1, 2],
 ];
@@ -428,11 +429,10 @@ for (const [what, first, third] of lookalikes)
     assert.equal(inFile(code, `const rows = ${third};`)?.from, 3);
   });
 
-test("locate refuses a quote whose end is blank only once unescaped", () => {
+test("locate refuses a quote whose start is blank only once unescaped", () => {
   const code = "ot_allowed(user);\n\nsend(user.id);";
   for (const quote of [
     String.raw`\not_allowed(user);`,
-    String.raw`send(user.id);\n`,
     String.raw`\nsend(user.id);`,
   ])
     assert.equal(inFile(code, quote), null, quote);

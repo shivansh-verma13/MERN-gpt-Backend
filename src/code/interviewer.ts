@@ -98,14 +98,21 @@ const clean = (text: string) =>
     .join(" ")
     .trim();
 
-// Undoes stray escapes in the model's prose. One that the code we show with it
-// holds is part of that code, and stays.
-const unescapeProse = (text: string, shown: Evidence[] = []) =>
-  text.replace(/\\(r\\n|[nt"`\\])/g, (escape, code: string) =>
-    shown.some(({ quote }) => quote.includes(escape))
+// Escaped quote marks are always stray. An escaped line break only is where it
+// reads as one: "\n", "\t" and "\\" may well be what the sentence is about.
+const STRAY = /\\\\|\\(["`])|(?<!["'`])\\(?:r\\n|n)(?=\s|\p{Lu}|$)/gu;
+
+// For text people read. What the code shown with it holds is part of that code.
+const tidy = (text: string, shown: Evidence[] = []) =>
+  text.replace(STRAY, (escape, mark?: string) =>
+    escape === "\\\\" || shown.some(({ quote }) => quote.includes(escape))
       ? escape
-      : unescapeOne(code),
+      : (mark ?? "\n"),
   );
+
+// For matching a claim against the answer, where a wrong guess matches nothing.
+const unescapeAll = (text: string) =>
+  text.replace(/\\(r\\n|[nt"`\\])/g, (_, code: string) => unescapeOne(code));
 
 const filled = (texts: string[]) =>
   texts.map((text) => text.trim()).filter(Boolean);
@@ -181,11 +188,12 @@ function readQuestion(
   );
   if (unopened.length)
     return `flow names files you have not opened with read_file: ${unopened.join(", ")}`;
+  const asked = tidy(text, evidence);
   const lines = JSON.stringify(evidence);
   if (
     kept.some(
       (each) =>
-        sameText(each.text, text) ||
+        sameText(each.text, asked) ||
         (each.topic === topic && JSON.stringify(each.basis) === lines),
     )
   )
@@ -193,9 +201,9 @@ function readQuestion(
   return {
     id: `q${kept.length + 1}`,
     topic,
-    text,
+    text: asked,
     basis: evidence,
-    facts,
+    facts: facts.map((fact) => tidy(fact, evidence)),
     flow,
   };
 }
@@ -332,8 +340,12 @@ function findClaim(
   given: string,
   result: Claim["result"],
 ) {
-  // Only a claim that is nowhere as given may have been escaped once too often.
-  const claim = all.includes(keyOf(given)) ? given : unescapeProse(given);
+  // A claim that is nowhere as given may have been escaped once too often.
+  // The careful reading goes first, as the answer may name an escape itself.
+  const claim =
+    [given, tidy(given), unescapeAll(given)].find((each) =>
+      all.includes(keyOf(each)),
+    ) ?? given;
   const wanted = keyOf(claim);
   const stopped = claim.trim().endsWith(".");
   const strict = result === "contradicted";
@@ -438,10 +450,11 @@ function judge(round: Round, claim: Read): Claim {
       result,
       evidence,
       note:
-        clean(unescapeProse(claim.note, evidence)) ||
+        clean(tidy(claim.note, evidence)) ||
         "The code we read does not settle this.",
       wouldSettle:
-        clean(claim.wouldSettle ?? "") || "The lines of code that decide this.",
+        clean(tidy(claim.wouldSettle ?? "", evidence)) ||
+        "The lines of code that decide this.",
     };
   if (cut)
     return unsettled(
@@ -473,7 +486,7 @@ function judge(round: Round, claim: Read): Claim {
     );
 
   // A note written around a quote that is not there can't be trusted either.
-  const note = wrong.length ? "" : clean(unescapeProse(claim.note, evidence));
+  const note = wrong.length ? "" : clean(tidy(claim.note, evidence));
   const usual = `The code shown here ${result === "supported" ? "backs this up" : "conflicts with this"}.`;
   const names = absent.map((name) => `"${name}"`).join(", ");
   return {
@@ -574,7 +587,7 @@ export async function checkAnswer(
     }
 
     const shown = find(round, stronger?.quotes ?? []);
-    const better = clean(unescapeProse(stronger?.text ?? "", shown.evidence));
+    const better = clean(tidy(stronger?.text ?? "", shown.evidence));
     const claimed = merge(read.map((claim) => judge(round, claim)));
     const check: CheckedAnswer = {
       claims: [...leftOut(kept.check?.claims ?? [], claimed), ...claimed],

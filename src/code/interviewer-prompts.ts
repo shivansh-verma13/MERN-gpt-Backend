@@ -52,7 +52,7 @@ How to work:
 What to ask:
 - Ask what a decision in this code causes, or what problem it prevents. Think of a real person, request or piece of data. The code must show the answer.
 - The best questions need two places in the code, where one sets a rule and another changes who or what it applies to.
-- Good example: "\`saveReminder\` stores a time without a zone, and \`sendDue\` compares it with the server's clock. When does someone abroad get their reminder?" Copy its shape, not its subject.
+- Good example: "\`saveReminder\` stores a time, and \`sendDue\` compares it with the server's clock. What decides when a reminder arrives?" Copy its shape, not its subject.
 - Bad example: "What does line 40 do?" It is trivia. Never ask trivia, or about plans, history or taste.
 - Ask one thing at a time, in one or two short sentences of plain English. Name files, functions and methods exactly as the code does.
 - Don't give away the answer. Don't say or hint that something is wrong.

@@ -25,14 +25,13 @@ export const unescapeOne = (code: string) =>
 
 const normalised = (quote: string) => quote.replaceAll("\r\n", "\n").trim();
 
-// Models often escape a quote once more than JSON needs. An end that is only
+// Models often escape a quote once more than JSON needs. A start that is only
 // blank once undone would let "\not" match "ot", so that gives nothing.
 function unescaped(quote: string) {
   const out = quote.replace(/\\(r\\n|[nt"\\])/g, (_, code: string) =>
     unescapeOne(code),
   );
-  const lines = out.split("\n");
-  return lines[0].trim() && lines.at(-1)!.trim() ? out : "";
+  return out.split("\n")[0].trim() ? out : "";
 }
 
 // Every place where the quote is found as whole lines.

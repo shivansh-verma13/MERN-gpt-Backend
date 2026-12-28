@@ -201,6 +201,7 @@ test("the instructions ask for an effect and refuse one-line questions", async (
   assert.ok((system.match(/^- Refused: .+ Better: .+$/gm) ?? []).length >= 3);
   assert.match(system, /hint that something is wrong/i);
   assert.match(system, /Good example: .*saveReminder.*sendDue/);
+  assert.match(system, /stores a time, and .* What decides when a reminder/);
   assert.match(system, /Refused: .*parcelCost/);
   assert.doesNotMatch(system, /rateLimit|booking/);
   const [submit] = tools.slice(-1);
@@ -1228,4 +1229,58 @@ test("an escape that the shown code holds stays in the note", async () => {
     { repo },
   );
   assert.equal(checked.claims[0].note, String.raw`It joins with "\n".`);
+});
+
+for (const note of [
+  String.raw`parse splits the body on "\n".`,
+  String.raw`It reads C:\temp\new.txt on start.`,
+  String.raw`It matches \t and \\ in names.`,
+])
+  test(`a true note stays as it is: ${note}`, async () => {
+    const { checked } = await check([
+      reply(verdict([claim({ note })], { text: note, quotes: [dropped] })),
+    ]);
+    assert.equal(checked.claims[0].note, note);
+    assert.equal(checked.stronger?.text, note);
+  });
+
+test("no stray escapes in what would settle a claim", async () => {
+  const { checked } = await check([
+    reply(
+      verdict([
+        claim({
+          result: "unsettled",
+          wouldSettle: String.raw`Where \"owner\" is set.`,
+        }),
+      ]),
+    ),
+  ]);
+  assert.equal(checked.claims[0].wouldSettle, 'Where "owner" is set.');
+});
+
+test("no stray escapes in a question or its facts", async () => {
+  const [one, two] = good(2);
+  const escaped = ask(String.raw`Who is \"owner\" here?`, {
+    topic: "other",
+    facts: [String.raw`The \`owner\` is saved with each note.`],
+  });
+  const { model } = scripted(reply(opened, questions(one, two, escaped)));
+  const list = await prepareQuestions(startRound(snapshot()), model, signal);
+  assert.equal(list[2].text, 'Who is "owner" here?');
+  assert.deepEqual(list[2].facts, ["The `owner` is saved with each note."]);
+});
+
+test("a claim about an escape in code keeps its result", async () => {
+  const answer = String.raw`It joins with "\n" each time.`;
+  const { checked, requests } = await check(
+    [
+      reply(
+        verdict([claim({ text: String.raw`It joins with \"\n\" each time.` })]),
+      ),
+    ],
+    { answer },
+  );
+  assert.equal(requests.length, 1);
+  assert.equal(checked.claims[0].text, answer);
+  assert.equal(checked.claims[0].result, "supported");
 });

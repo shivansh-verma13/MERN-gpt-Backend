@@ -25,6 +25,8 @@ export function geminiInterviewProvider(
         maxOutputTokens: 1400,
         temperature: 0.2,
         abortSignal: signal,
+        // One call is one request, which is what the limits count.
+        automaticContinuation: false,
       },
     });
     if (!result.text)
@@ -95,6 +97,7 @@ export function geminiTranscriber(
         maxOutputTokens: 1800,
         temperature: 0,
         abortSignal: signal,
+        automaticContinuation: false,
       },
     });
     const output = z

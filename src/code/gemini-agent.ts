@@ -100,6 +100,8 @@ export function geminiAgent(
             }
           : { temperature: 0.2, maxOutputTokens: 4000 }),
         abortSignal: signal,
+        // Each request is counted, so the library must not send more itself.
+        automaticContinuation: false,
       },
     };
     let response;

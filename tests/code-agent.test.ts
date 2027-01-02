@@ -1,5 +1,6 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
+import { z } from "zod";
 import {
   AgentError,
   Budget,
@@ -8,6 +9,10 @@ import {
   type Message,
 } from "../src/code/agent.js";
 import { geminiAgent, WRITER } from "../src/code/gemini-agent.js";
+import {
+  geminiInterviewProvider,
+  geminiTranscriber,
+} from "../src/interview-provider.js";
 import {
   createTools,
   type Ledger,
@@ -571,6 +576,55 @@ async function sentFor(t: TestContext, ...writer: unknown[]) {
   });
   return { url, waits, body };
 }
+
+// A reply that asks to be carried on. Each request is counted, so the library
+// must not send another by itself.
+test("one request to Google stays one, even when the reply can be carried on", async (t) => {
+  let sent = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    sent += 1;
+    const first = sent === 1;
+    return json({
+      candidates: [
+        {
+          content: { role: "model", parts: [{ text: `{"transcript":"a"}` }] },
+          finishReason: first ? "CONTINUATION" : "STOP",
+          ...(first && { continuationToken: "more" }),
+        },
+      ],
+    });
+  });
+  const signal = new AbortController().signal;
+  for (const call of [
+    () =>
+      geminiAgent(
+        KEY,
+        "test-model",
+        1000,
+      )({
+        system: "You interview.",
+        messages: [{ role: "user", text: "Look." }],
+        tools: [submit],
+        signal,
+      }),
+    () =>
+      geminiInterviewProvider(KEY, "test-model", 1000)(
+        {} as never,
+        z.object({ transcript: z.string() }),
+        signal,
+      ),
+    () =>
+      geminiTranscriber(KEY, "test-model", 1000)(
+        Buffer.alloc(8),
+        "audio/webm",
+        signal,
+      ),
+  ]) {
+    sent = 0;
+    await call();
+    assert.equal(sent, 1);
+  }
+});
 
 const submitted: Record<string, unknown> = { ...submit.schema };
 delete submitted.$schema;

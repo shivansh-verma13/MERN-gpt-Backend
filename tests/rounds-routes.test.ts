@@ -2439,3 +2439,63 @@ for (const how of ["typed", "spoken"])
     assert.equal(reserved.amount, reserved.sent);
     assert.equal((await s.usage(u.id, day)).code, 0);
   });
+
+const NO_JOB = { path: "job", message: "Add some text from the job post." };
+const NO_RESUME = {
+  path: "resume",
+  message: "Add some text about your work.",
+};
+
+test("a job description with nothing to quote is refused before anything is reserved", async (t) => {
+  for (const codeQuestions of [false, true]) {
+    const s = await setup(t, { codeQuestions });
+    const u = await s.user();
+    const refused = async (more: object) => {
+      const reply = await s.call(u, "/api/code-rounds", "POST", s.body(more));
+      assert.equal(reply.status, 422, reply.text);
+      return reply.data;
+    };
+    for (const job of [".", "- - -", "me\n.", "*".repeat(8000)])
+      for (const more of [
+        { job },
+        { job, resume: RESUME },
+        { job, resume: RESUME, repo: REPO },
+      ]) {
+        const data = await refused(more);
+        assert.equal(data.code, "invalid");
+        assert.deepEqual(data.fields, [NO_JOB]);
+      }
+    const both = await refused({ job: ".", resume: "." });
+    assert.equal(both.code, "invalid");
+    assert.deepEqual(both.fields, [NO_RESUME, NO_JOB]);
+    // With a repo the résumé is what has to be put right first.
+    const withRepo = await refused({ job: ".", resume: ".", repo: REPO });
+    assert.equal(withRepo.code, "resume_needed");
+    await s.settled();
+    assert.deepEqual(await s.usage(u.id), none);
+    assert.equal(s.sent.length, 0);
+    assert.equal(s.downloads.length, 0);
+  }
+});
+
+test("a blank job description, or one of one word, is taken", async (t) => {
+  const s = await setup(t, { ...OFF, dailyLimit: 50 });
+  const u = await s.user();
+  for (const job of ["", "  \n ", "Cashier", "Keep the notes service up."]) {
+    const started = await s.call(
+      u,
+      "/api/code-rounds",
+      "POST",
+      s.body({ job }),
+    );
+    assert.equal(started.status, 202, started.text);
+    await s.settled();
+  }
+});
+
+test("a round without AI takes any job description as before", async (t) => {
+  const s = await setup(t, { ...OFF, mode: "demo" });
+  const u = await s.user();
+  const round = await s.ready(u, { job: "." });
+  assert.equal(round.status, "ready");
+});

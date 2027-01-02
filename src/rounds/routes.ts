@@ -368,20 +368,34 @@ export function registerCodeRounds(
         const hasCode = live && named !== null;
         const codeQuestions = config.codeQuestions === true;
         const resume = removeContacts(input.resume);
-        // A résumé with nothing to quote can never be planned.
-        const empty = live && input.resume !== "" && !hasQuote(resume);
+        // A text with nothing to quote can never be planned. Each is checked as
+        // the planner will quote from it.
+        const unusable = (given: string) =>
+          live && given !== "" && !hasQuote(given);
+        const empty = input.resume !== "" && unusable(resume);
         if (hasCode && (empty || (!codeQuestions && !input.resume)))
           throw fail(
             422,
             "Add your résumé too. Your code is used to check what it says.",
             "resume_needed",
           );
-        if (empty) {
-          const message = "Add some text about your work.";
-          throw new HttpError(422, message, "invalid", {
-            fields: [{ path: "resume", message }],
-          });
-        }
+        const fields = [
+          ...(empty
+            ? [{ path: "resume", message: "Add some text about your work." }]
+            : []),
+          ...(unusable(input.job)
+            ? [{ path: "job", message: "Add some text from the job post." }]
+            : []),
+        ];
+        if (fields.length)
+          throw new HttpError(
+            422,
+            fields.length > 1
+              ? "Please check the supplied fields."
+              : fields[0].message,
+            "invalid",
+            { fields },
+          );
         const limit = roundLimit(hasCode, codeQuestions);
         if (live) {
           const result = await allowance.startRound(ownerId, day, hasCode);

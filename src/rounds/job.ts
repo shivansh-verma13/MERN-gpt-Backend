@@ -250,7 +250,8 @@ export function createJobs(deps: JobDeps) {
       // a main request too if the backup has to stand in for it.
       const coming =
         next === "main" || (next === "writer" && models.backup) ? 1 : 0;
-      const main = round.budget.limit - round.budget.used + coming;
+      // The round's own limit, which the reading holds below for a while.
+      const main = limitOf(row) - round.budget.used + coming;
       const writer =
         next === "writer" || (writes && stage === "reading") ? 1 : 0;
       // The reading can go on: the backup will do the writing.
@@ -382,7 +383,8 @@ export function createJobs(deps: JobDeps) {
       beat();
       // A retry sends nothing unless the stages ahead of it and the answers fit.
       if (again) {
-        const stages = { reading: writes ? 3 : 2, writing: 2, planning: 1 };
+        // A reading takes at least two requests: to open a file, and to submit.
+        const stages = { reading: writes ? 4 : 3, writing: 2, planning: 1 };
         room(questions.length ? 0 : stages[first]);
       }
 
@@ -396,7 +398,16 @@ export function createJobs(deps: JobDeps) {
         }
         if (first === "reading")
           await step("reading", async () => {
-            leads = await readRepo(round, reader, signal, onStep);
+            // It is not offered what must follow: the writing and planning,
+            // and the answers.
+            const { limit } = round.budget;
+            const after = (writes ? 2 : 1) + kindsFor(row.input, asks).length;
+            round.budget.limit = limit - after;
+            try {
+              leads = await readRepo(round, reader, signal, onStep);
+            } finally {
+              round.budget.limit = limit;
+            }
             return { status: writes ? "writing" : "planning" };
           });
         // Checked before each send that a long stage could have left no room for.
@@ -578,6 +589,8 @@ export async function settleStale(
     }
   if (!ended) return settled;
 
+  // A round whose own settling failed is left for the next of these hourly
+  // sweeps, on purpose: ended rounds are too costly to read more often.
   for (const status of ["stopped", "completed"] as const)
     for (const round of await store.findFields(
       "code_rounds",

@@ -99,6 +99,21 @@ function isQuote(quote: string, source: string) {
   );
 }
 
+// Whether any words of the text would do as a quote: two next to each other on a
+// line, or the whole of a text that is one word.
+export function hasQuote(source: string) {
+  if (isQuote(source.trim(), source)) return true;
+  return source.split(/[\r\n\u2028\u2029]/).some((line) => {
+    const words = [...line.matchAll(/\S+/g)].filter(([word]) =>
+      countWords(word),
+    );
+    return words.slice(1).some((next, i) => {
+      const end = next.index + next[0].length;
+      return isQuote(line.slice(words[i].index, end), source);
+    });
+  });
+}
+
 const notes = ({ text, facts, basis }: CodeQuestion) => ({
   question: text,
   facts,

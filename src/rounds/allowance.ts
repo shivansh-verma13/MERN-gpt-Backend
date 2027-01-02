@@ -17,16 +17,15 @@ export const roundLimit = (hasRepo: boolean, codeQuestions: boolean) =>
       ? CODE_ROUND_REQUESTS
       : CHECKED_ROUND_REQUESTS;
 
-// A saved round keeps the size it was made with, whatever the setting is now.
-// One saved before that was kept has code questions if it has a repo.
+// A saved round keeps what it was made with, whatever the setting or the sizes
+// above are now. One saved before these were kept asks about code, and had the
+// sizes of then: these numbers must not follow the constants.
 export const limitOf = ({
   repo,
   requestLimit,
-}: Pick<CodeRound, "repo" | "requestLimit">) =>
-  requestLimit ?? roundLimit(repo !== null, true);
-// False only for a round made to check a résumé against a repo.
-export const asksCode = (row: Pick<CodeRound, "repo" | "requestLimit">) =>
-  limitOf(row) !== CHECKED_ROUND_REQUESTS;
+}: Pick<CodeRound, "repo" | "requestLimit">) => requestLimit ?? (repo ? 12 : 5);
+export const asksCode = (row: Pick<CodeRound, "asksCode">) =>
+  row.asksCode ?? true;
 
 export type Limits = Pick<
   Config,

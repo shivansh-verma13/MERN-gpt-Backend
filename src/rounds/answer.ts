@@ -196,6 +196,13 @@ export function createAnswering({
     throw changed();
   }
 
+  // A round that stopped or was completed meanwhile gives back what was just set
+  // aside for it.
+  async function settleIfEnded(row: CodeRound) {
+    if (row.status === "stopped" || row.status === "completed")
+      await allowance.settle(row);
+  }
+
   // Each single request has its own time, within the time of the whole answer.
   const timed =
     (model: AgentModel): AgentModel =>
@@ -275,6 +282,9 @@ export function createAnswering({
     } catch (error) {
       // It was never sent.
       await giveBack().catch(() => {});
+      await settleIfEnded(row).catch(() =>
+        console.log(JSON.stringify({ event: "settle_failed" })),
+      );
       throw recordingReplyFor(error, signal.aborted, clock.now());
     }
     record.count("requests:transcribe");
@@ -429,14 +439,14 @@ export function createAnswering({
         ms: clock.now() - started,
         result,
       });
-      // What was used stays used, whether or not the answer is saved. A round
-      // stopped meanwhile gives back what was just set aside for it.
-      await count()
-        .then(() => row.status === "stopped" && allowance.settle(row))
-        .catch((error) => {
-          if (error instanceof HttpError) lost = true;
-          else console.log(JSON.stringify({ event: "answer_count_failed" }));
-        });
+      // What was used stays used, whether or not the answer is saved.
+      const failed = (error: unknown) => {
+        if (error instanceof HttpError) lost = true;
+        else console.log(JSON.stringify({ event: "answer_count_failed" }));
+      };
+      // Settled even when another call has made this one's count out of date.
+      await count().catch(failed);
+      await settleIfEnded(row).catch(failed);
     }
     if (lost) throw changed();
     return assessed;

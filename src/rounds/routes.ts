@@ -24,7 +24,7 @@ import {
 import { exportRound } from "./export.js";
 import { createJobs, FINAL, shownStatus, StillRunning } from "./job.js";
 import { isBusy } from "./models.js";
-import { plainQuestions } from "./plan.js";
+import { hasQuote, plainQuestions } from "./plan.js";
 import { createRecorder } from "./record.js";
 import { removeContacts } from "./redact.js";
 import { createRepos, realClock } from "./repos.js";
@@ -367,12 +367,21 @@ export function registerCodeRounds(
         const day = created.slice(0, 10);
         const hasCode = live && named !== null;
         const codeQuestions = config.codeQuestions === true;
-        if (hasCode && !codeQuestions && !input.resume)
+        const resume = removeContacts(input.resume);
+        // A résumé with nothing to quote can never be planned.
+        const empty = live && input.resume !== "" && !hasQuote(resume);
+        if (hasCode && (empty || (!codeQuestions && !input.resume)))
           throw fail(
             422,
             "Add your résumé too. Your code is used to check what it says.",
             "resume_needed",
           );
+        if (empty) {
+          const message = "Add some text about your work.";
+          throw new HttpError(422, message, "invalid", {
+            fields: [{ path: "resume", message }],
+          });
+        }
         const limit = roundLimit(hasCode, codeQuestions);
         if (live) {
           const result = await allowance.startRound(ownerId, day, hasCode);
@@ -392,7 +401,7 @@ export function registerCodeRounds(
           input: {
             role: input.role,
             job: input.job,
-            resume: removeContacts(input.resume),
+            resume,
             repo: address,
           },
           repo:
@@ -415,6 +424,7 @@ export function registerCodeRounds(
           requestsUsed: 0,
           spareLeft: 1,
           requestLimit: limit,
+          asksCode: hasCode && codeQuestions,
           reserved: {
             day,
             amount: live ? limit : 0,

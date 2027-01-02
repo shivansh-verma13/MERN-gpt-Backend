@@ -69,6 +69,8 @@ export type CodeRound = {
   // The most requests the round may send. Rounds saved before this was kept
   // don't have it.
   requestLimit?: number;
+  // Whether it was made to ask about code. Missing means it was.
+  asksCode?: boolean;
   // What was set aside from the day's shares and how much of it was sent. The
   // writer's requests have a share of their own.
   reserved: {

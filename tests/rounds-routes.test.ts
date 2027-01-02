@@ -2227,3 +2227,215 @@ test("a round saved with code questions finishes after the setting is turned off
   }
   assert.equal(round.status, "completed");
 });
+
+// A reading that goes on for as long as it may.
+const longReading = (request: Request) =>
+  asks(request, "submit_reading") && request.mustCall !== "submit_reading"
+    ? searching()
+    : answers()(request);
+
+for (const [codeQuestions, limit] of [
+  [false, 10],
+  [true, 12],
+] as const)
+  for (const before of [0, 1, 2, 3, 4])
+    test(`a reading retried with ${before} of ${limit} requests used ends ready within them`, async (t) => {
+      let calls = 0;
+      const s = await setup(t, {
+        codeQuestions,
+        reader: (request) => {
+          calls += 1;
+          // A busy reply uses none of the round's requests.
+          if (!before && calls === 1) throw busy();
+          if (calls === before) throw new AgentError("quota", "full");
+          return longReading(request);
+        },
+      });
+      const u = await s.user();
+      const first = await s.ready(u, { resume: RESUME, repo: REPO });
+      assert.equal(first.status, "stopped");
+      assert.equal((await s.row(first.id)).requestsUsed, before);
+      assert.equal((await s.send(u, first, "retry")).status, 202);
+      await s.settled();
+      const round = await s.get(u, first.id);
+      assert.equal(round.status, "ready", round.stopReason);
+      const { requestsUsed, reserved } = await s.row(first.id);
+      assert.ok(requestsUsed + 3 <= limit, `used ${requestsUsed}`);
+      // The lower limit of the reading never reaches what is set aside. The
+      // writing counts on the round but is paid from the writer's share.
+      const written = codeQuestions ? 1 : 0;
+      assert.equal(
+        reserved.amount - reserved.sent,
+        limit - requestsUsed + written,
+      );
+    });
+
+for (const [codeQuestions, used] of [
+  [false, 5],
+  [true, 6],
+] as const)
+  test(`a reading with no room to open a file, code questions ${codeQuestions ? "on" : "off"}, sends nothing`, async (t) => {
+    const s = await setup(t, {
+      codeQuestions,
+      reader: () => {
+        throw busy();
+      },
+    });
+    const u = await s.user();
+    const first = await s.ready(u, { resume: RESUME, repo: REPO });
+    await s.store.update("code_rounds", first.id, {}, { requestsUsed: used });
+    const sent = s.sent.length;
+    await s.send(u, await s.get(u, first.id), "retry");
+    await s.settled();
+    assert.equal((await s.get(u, first.id)).stopReason, "budget");
+    assert.equal(s.sent.length, sent);
+  });
+
+const NOTHING_TO_ASK = [
+  "me@example.com",
+  "me@example.com +91 98765 43210",
+  "https://github.com/me",
+  ".",
+  "me@example.com\nCashier",
+];
+
+test("a résumé with nothing to ask about is refused before anything is reserved", async (t) => {
+  for (const codeQuestions of [false, true]) {
+    const s = await setup(t, { codeQuestions });
+    const u = await s.user();
+    for (const resume of NOTHING_TO_ASK) {
+      const checked = await s.call(
+        u,
+        "/api/code-rounds",
+        "POST",
+        s.body({ resume, repo: REPO }),
+      );
+      assert.equal(checked.status, 422, resume);
+      assert.equal(checked.data.code, "resume_needed");
+      const plain = await s.call(
+        u,
+        "/api/code-rounds",
+        "POST",
+        s.body({ resume }),
+      );
+      assert.equal(plain.status, 422, resume);
+      assert.equal(plain.data.code, "invalid");
+      assert.deepEqual(plain.data.fields, [
+        { path: "resume", message: "Add some text about your work." },
+      ]);
+    }
+    await s.settled();
+    assert.deepEqual(await s.usage(u.id), none);
+    assert.equal(s.sent.length, 0);
+    assert.equal(s.downloads.length, 0);
+  }
+});
+
+test("a résumé of one word, or of one long line, has something to ask about", async (t) => {
+  const s = await setup(t, { ...OFF, mode: "live", dailyLimit: 50 });
+  const u = await s.user();
+  for (const resume of ["Cashier", `${"Ran the till. ".repeat(40)}\n.`]) {
+    const started = await s.call(
+      u,
+      "/api/code-rounds",
+      "POST",
+      s.body({ resume }),
+    );
+    assert.equal(started.status, 202, started.text);
+    await s.settled();
+  }
+});
+
+test("a round without AI takes any résumé as before", async (t) => {
+  const s = await setup(t, { ...OFF, mode: "demo" });
+  const u = await s.user();
+  const round = await s.ready(u, { resume: "me@example.com" });
+  assert.equal(round.status, "ready");
+});
+
+test("a saved round keeps whether it asks about code, whatever its limit", async (t) => {
+  let down = true;
+  const off = await setup(t, {
+    ...OFF,
+    reader: (request) => {
+      if (down && asks(request, "submit_plan")) throw busy();
+      return answers()(request);
+    },
+  });
+  const u = await off.user();
+  const first = await off.ready(u, { resume: RESUME, repo: REPO });
+  assert.equal((await off.row(first.id)).asksCode, false);
+  await off.store.update("code_rounds", first.id, {}, { requestLimit: 11 });
+  down = false;
+  const on = await setup(t, { store: off.store });
+  const stopped = await on.get(u, first.id);
+  assert.equal((await on.send(u, stopped, "retry")).status, 202);
+  await on.settled();
+  const round = await on.get(u, first.id);
+  assert.equal(round.status, "ready", round.stopReason);
+  assert.equal(kinds(round).join(), "resume,connect,role");
+  assert.equal(on.sent.includes("writer"), false);
+});
+
+// Another server completes the round just as this one sets aside more for it.
+for (const how of ["typed", "spoken"])
+  test(`a round completed elsewhere gives back what a late ${how} answer set aside`, async (t) => {
+    const s = await setup(t, {
+      transcribe: async () => ({ transcript: "Spoken words", tokens: 1 }),
+    });
+    const u = await s.user();
+    const round = await s.ready(u, { repo: REPO });
+    const reserve = s.store.reserveMany.bind(s.store);
+    let completed = false;
+    t.mock.method(
+      s.store,
+      "reserveMany",
+      async (...args: Parameters<typeof reserve>) => {
+        if (!completed) {
+          completed = true;
+          const row = await s.row(round.id);
+          await s.store.update(
+            "code_rounds",
+            round.id,
+            {},
+            {
+              status: "completed",
+              answers: [1, 2, 3].map((n) => ({
+                n,
+                requestId: randomUUID(),
+                answer: ANSWER,
+                checked: null,
+                coaching: null,
+                at: new Date(s.time.now).toISOString(),
+              })),
+              version: row.version + 1,
+            },
+          );
+        }
+        return reserve(...args);
+      },
+    );
+    // A new day, so more has to be set aside before anything is sent.
+    s.time.now += 86_400_000;
+    const day = new Date(s.time.now).toISOString().slice(0, 10);
+    const late =
+      how === "typed"
+        ? await s.answer(u, round, 1)
+        : await s.call(
+            u,
+            `/api/code-rounds/${round.id}/transcribe`,
+            "POST",
+            Buffer.alloc(200),
+            {
+              "Content-Type": "audio/webm",
+              "X-Interview-Version": String(round.version),
+              "X-Audio-Consent": "true",
+            },
+          );
+    assert.equal(late.status, 409, late.text);
+    assert.ok(completed);
+    const { reserved } = await s.row(round.id);
+    assert.equal(reserved.day, day);
+    assert.equal(reserved.amount, reserved.sent);
+    assert.equal((await s.usage(u.id, day)).code, 0);
+  });

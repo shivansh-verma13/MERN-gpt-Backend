@@ -114,14 +114,15 @@ test("salted password hashes, authentication, cookies, CSRF, origin checks and l
       (await f.call("/api/auth/me", "GET", undefined, u)).data.user.id,
       u.id,
     );
-    assert.equal(
-      (
-        await f.call("/api/interviews", "POST", start(), u, {
-          "X-CSRF-Token": "wrong",
-        })
-      ).response.status,
-      403,
-    );
+    const stale = await f.call("/api/interviews", "POST", start(), u, {
+      "X-CSRF-Token": "wrong",
+    });
+    assert.equal(stale.response.status, 403);
+    // The page signs out on this code, so other refusals must not carry it.
+    assert.deepEqual(stale.data, {
+      error: "Session validation failed. Refresh and retry.",
+      code: "session_changed",
+    });
     assert.equal(
       (
         await f.call("/api/interviews", "POST", start(), u, {

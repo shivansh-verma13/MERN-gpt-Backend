@@ -132,7 +132,11 @@ export function createApp(store: Store, config: Config) {
       !["GET", "HEAD"].includes(req.method) &&
       req.headers["x-csrf-token"] !== session.csrf
     )
-      throw new HttpError(403, "Session validation failed. Refresh and retry.");
+      throw new HttpError(
+        403,
+        "Session validation failed. Refresh and retry.",
+        "session_changed",
+      );
     res.locals.user = user;
     res.locals.session = session;
     res.locals.next();

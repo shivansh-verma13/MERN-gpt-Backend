@@ -403,6 +403,11 @@ export function createJobs(deps: JobDeps) {
             const { limit } = round.budget;
             const after = (writes ? 2 : 1) + kindsFor(row.input, asks).length;
             round.budget.limit = limit - after;
+            // Nor the round's spare try, which a refused plan needs, as long as
+            // the reading keeps room to open a file and submit.
+            const { left } = round.spare;
+            if (round.budget.limit - round.budget.used - left >= 2)
+              round.budget.limit -= left;
             try {
               leads = await readRepo(round, reader, signal, onStep);
             } finally {

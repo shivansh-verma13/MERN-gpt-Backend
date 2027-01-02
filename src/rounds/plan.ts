@@ -43,7 +43,7 @@ Rules:
 - Refer to what the job description or résumé says in your own words. Never paste its wording into a question: exact words go only in the quote field. Names of tools, skills and products are fine.
 - Fit the questions to the role. Don't assume what field it is in.
 - Never suggest that something the person says about themselves is untrue.
-- A quote is copied character for character from the résumé or job description, from two words to ${MAX_QUOTE} characters of one line, or all of a text that is a single word. "[removed]" is not one of the words.`;
+- A quote is copied character for character from the résumé or job description: a whole line of it, or at least two words of one line, in at most ${MAX_QUOTE} characters. "[removed]" is not a word.`;
 
 const submitPlan: ToolDefinition = {
   name: "submit_plan",
@@ -82,35 +82,78 @@ const NAMES = { resume: "résumé", job: "job description" };
 const same = (text: string) =>
   text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
 
-const countWords = (text: string) =>
-  text
-    .replaceAll("[removed]", " ")
-    .split(/\s+/)
-    .filter((word) => /[\p{L}\p{N}]/u.test(word)).length;
+const NEWLINE = /[\r\n\u2028\u2029]/;
+const LETTER = /[\p{L}\p{N}]/u;
+const LETTERS = /[\p{L}\p{N}]/gu;
+// Scripts written without spaces between words.
+const UNSPACED =
+  /[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}\p{scx=Thai}\p{scx=Lao}\p{scx=Khmer}\p{scx=Myanmar}]/u;
+const segmenter = new Intl.Segmenter("en", { granularity: "word" });
 
-// A few words from one line, which says what a question is about. A source of
-// one word, such as "Cashier", is quoted whole.
-function isQuote(quote: string, source: string) {
-  const words = countWords(quote);
-  return (
-    (words >= 2 || (words === 1 && quote === source.trim())) &&
-    quote.length <= MAX_QUOTE &&
-    !/[\r\n\u2028\u2029]/.test(quote)
-  );
+// Contacts that were taken out are no words, and nor are pieces of the marker.
+const blank = (line: string) =>
+  line.replaceAll("[removed]", (marker) => " ".repeat(marker.length));
+
+// Where each word of a line starts and ends, from its first letter or number to
+// its last, and how long those two characters are.
+function* wordsOf(line: string) {
+  for (const token of blank(line).matchAll(/\S+/g)) {
+    const [text] = token;
+    const parts = UNSPACED.test(text)
+      ? segmenter.segment(text)
+      : [{ segment: text, index: 0 }];
+    for (const { segment, index } of parts) {
+      const letters = segment.match(LETTERS);
+      if (!letters) continue;
+      const [head, tail] = [letters[0], letters[letters.length - 1]];
+      const from = token.index + index;
+      yield {
+        start: from + segment.indexOf(head),
+        end: from + segment.lastIndexOf(tail) + tail.length,
+        head: head.length,
+        tail: tail.length,
+      };
+    }
+  }
 }
 
-// Whether any words of the text would do as a quote: two next to each other on a
-// line, or the whole of a text that is one word.
+const isWholeLine = (quote: string, line: string) =>
+  quote === line.trim() && LETTER.test(blank(line));
+
+// A whole line, such as "Cashier", or a few words from one line, which says what
+// a question is about.
+function isQuote(quote: string, source: string) {
+  if (!LETTER.test(quote) || quote.length > MAX_QUOTE || NEWLINE.test(quote))
+    return false;
+  return source.split(NEWLINE).some((line) => {
+    if (isWholeLine(quote, line)) return true;
+    let at = line.indexOf(quote);
+    if (at < 0) return false;
+    const words = [...wordsOf(line)];
+    // It holds two words if it reaches past the first word it touches.
+    for (let i = 0; at >= 0; at = line.indexOf(quote, at + 1)) {
+      while (words[i] && words[i].end <= at) i++;
+      if (words[i + 1]?.start < at + quote.length) return true;
+    }
+    return false;
+  });
+}
+
+// Whether the text holds anything that would do as a quote.
 export function hasQuote(source: string) {
-  if (isQuote(source.trim(), source)) return true;
-  return source.split(/[\r\n\u2028\u2029]/).some((line) => {
-    const words = [...line.matchAll(/\S+/g)].filter(([word]) =>
-      countWords(word),
-    );
-    return words.slice(1).some((next, i) => {
-      const end = next.index + next[0].length;
-      return isQuote(line.slice(words[i].index, end), source);
-    });
+  return source.split(NEWLINE).some((line) => {
+    const whole = line.trim();
+    if (whole.length <= MAX_QUOTE) return isWholeLine(whole, line);
+    // A longer line needs two words close enough, if only by their near ends.
+    let last;
+    for (const word of wordsOf(line)) {
+      if (last) {
+        const shortest = word.start + word.head - (last.end - last.tail);
+        if (shortest <= MAX_QUOTE) return true;
+      }
+      last = word;
+    }
+    return false;
   });
 }
 
@@ -187,12 +230,12 @@ export async function planQuestions(
         seen.add(same(text));
         if (from) {
           const source = from === "job" ? job : resume;
-          if (!isQuote(quote, source))
-            fail(
-              `it needs a quote from the ${NAMES[from]}, two words to ${MAX_QUOTE} characters of one line`,
-            );
-          else if (!source.includes(quote))
+          if (!source.includes(quote))
             fail(`its quote is not exact words from the ${NAMES[from]}`);
+          else if (!isQuote(quote, source))
+            fail(
+              `it needs a quote from the ${NAMES[from]}: a whole line, or at least two words of one line, in at most ${MAX_QUOTE} characters`,
+            );
         }
         return { kind, text, about: from && { from, quote } };
       });

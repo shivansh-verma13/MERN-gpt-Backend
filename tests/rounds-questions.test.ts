@@ -19,7 +19,7 @@ import {
   CLAIM_SYSTEM,
 } from "../src/code/interviewer-prompts.js";
 import { coachAnswer } from "../src/rounds/coach.js";
-import { plainQuestions, planQuestions } from "../src/rounds/plan.js";
+import { hasQuote, plainQuestions, planQuestions } from "../src/rounds/plan.js";
 import { removeContacts } from "../src/rounds/redact.js";
 import {
   kindsFor,
@@ -413,6 +413,65 @@ test("a job or résumé of one word can be quoted whole", async () => {
       quote,
     );
   }
+});
+
+// Whether the planner takes the quote from a résumé on its first reply.
+async function takes(source: string, quote: string) {
+  const { model } = scripted(
+    plan(
+      item("How would you open?", quote),
+      item("And close?", quote),
+      three[2],
+    ),
+  );
+  return planQuestions(
+    input({ resume: source }),
+    [],
+    spending(model, 5, 0),
+  ).then(
+    () => true,
+    (error: unknown) => {
+      assert.ok(invalid(error), String(error));
+      return false;
+    },
+  );
+}
+
+const LONG = `${"x".repeat(150)} ${"y".repeat(150)}`;
+
+test("a résumé of short lines, or without spaces, can be quoted", async () => {
+  for (const [source, quote] of [
+    ["Cashier\nBarista\nDriver", "Barista"],
+    ["Skills\n- Cashier\n", "- Cashier"],
+    ["[removed] Cashier\nDriver", "[removed] Cashier"],
+    ["收银\n库存管理", "收银"],
+    ["负责门店收银和库存管理，处理客户投诉。", "收银和库存"],
+    ["三年間、病院の受付で働きました。", "病院の受付"],
+    ["ทำงานเป็นพนักงานต้อนรับ", "พนักงานต้อนรับ"],
+    // Neighbouring words that only fit when cut.
+    [LONG, `${"x".repeat(100)} ${"y".repeat(99)}`],
+  ]) {
+    assert.equal(await takes(source, quote), true, quote);
+    assert.equal(hasQuote(source), true, source);
+  }
+});
+
+test("hasQuote and the planner refuse the same texts", async () => {
+  for (const [source, quote] of [
+    ["[removed]", "[removed]"],
+    ["[removed].\n- [removed]", "- [removed]"],
+    // Pieces of what was taken out are not words.
+    ["[removed] [removed]", "removed] [removed"],
+    ["- - -\n***", "- - -"],
+    ["x".repeat(201), "x".repeat(200)],
+    [`${"x".repeat(150)}${" ".repeat(200)}y${".".repeat(200)}`, "x y"],
+    [`Cashier ${".".repeat(200)}`, "Cashier"],
+  ]) {
+    assert.equal(await takes(source, quote), false, quote);
+    assert.equal(hasQuote(source), false, source);
+  }
+  assert.equal(await takes("Head cashier\nDriver", "cashier"), false);
+  assert.equal(await takes("收银\n库存管理", "收"), false);
 });
 
 test("with a job description, every role question quotes it", async () => {

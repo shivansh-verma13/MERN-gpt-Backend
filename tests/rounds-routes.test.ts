@@ -2270,6 +2270,31 @@ for (const [codeQuestions, limit] of [
       );
     });
 
+for (const before of [2, 3])
+  test(`a tight retry at ${before} of 10 used survives a refused first plan`, async (t) => {
+    let calls = 0;
+    let plans = 0;
+    const s = await setup(t, {
+      codeQuestions: false,
+      reader: (request) => {
+        calls += 1;
+        if (calls === before) throw new AgentError("quota", "full");
+        if (asks(request, "submit_plan") && !plans++)
+          return reply("submit_plan", { questions: [] });
+        return longReading(request);
+      },
+    });
+    const u = await s.user();
+    const first = await s.ready(u, { resume: RESUME, repo: REPO });
+    assert.equal((await s.row(first.id)).requestsUsed, before);
+    assert.equal((await s.send(u, first, "retry")).status, 202);
+    await s.settled();
+    const round = await s.get(u, first.id);
+    assert.equal(round.status, "ready", round.stopReason);
+    assert.equal(plans, 2);
+    assert.ok((await s.row(first.id)).requestsUsed + 3 <= 10);
+  });
+
 for (const [codeQuestions, used] of [
   [false, 5],
   [true, 6],
@@ -2296,7 +2321,6 @@ const NOTHING_TO_ASK = [
   "me@example.com +91 98765 43210",
   "https://github.com/me",
   ".",
-  "me@example.com\nCashier",
 ];
 
 test("a résumé with nothing to ask about is refused before anything is reserved", async (t) => {
@@ -2334,7 +2358,13 @@ test("a résumé with nothing to ask about is refused before anything is reserve
 test("a résumé of one word, or of one long line, has something to ask about", async (t) => {
   const s = await setup(t, { ...OFF, mode: "live", dailyLimit: 50 });
   const u = await s.user();
-  for (const resume of ["Cashier", `${"Ran the till. ".repeat(40)}\n.`]) {
+  for (const resume of [
+    "Cashier",
+    "Cashier\nBarista\nDriver",
+    "me@example.com\nCashier",
+    "负责门店收银和库存管理",
+    `${"Ran the till. ".repeat(40)}\n.`,
+  ]) {
     const started = await s.call(
       u,
       "/api/code-rounds",
@@ -2455,7 +2485,7 @@ test("a job description with nothing to quote is refused before anything is rese
       assert.equal(reply.status, 422, reply.text);
       return reply.data;
     };
-    for (const job of [".", "- - -", "me\n.", "*".repeat(8000)])
+    for (const job of [".", "- - -", "*\n.", "*".repeat(8000)])
       for (const more of [
         { job },
         { job, resume: RESUME },

@@ -117,14 +117,34 @@ function* wordsOf(line: string) {
   }
 }
 
+// What a line is made of, besides marks such as a bullet or a full stop. An
+// accent or a vowel sign belongs to the character before it, and what stands for
+// a removed contact is no mark.
+const KEPT = /\[removed\]|[\p{L}\p{N}]\p{M}*/gu;
+
+// A line from the first of these to the last, found in one pass: a pattern tied
+// to the end of the line is slow on a long run of marks.
+function bare(line: string) {
+  let from: number | undefined;
+  let to = 0;
+  for (const found of line.matchAll(KEPT)) {
+    from ??= found.index;
+    to = found.index + found[0].length;
+  }
+  return line.slice(from ?? 0, to);
+}
+
 const isWholeLine = (quote: string, line: string) =>
-  quote === line.trim() && LETTER.test(blank(line));
+  line.includes(quote) &&
+  bare(quote) === bare(line) &&
+  LETTER.test(blank(line));
 
 // A whole line, such as "Cashier", or a few words from one line, which says what
 // a question is about.
 function isQuote(quote: string, source: string) {
-  if (!LETTER.test(quote) || quote.length > MAX_QUOTE || NEWLINE.test(quote))
-    return false;
+  // Half of a character could be found inside a whole one.
+  if (!LETTER.test(quote) || /\p{Cs}/u.test(quote)) return false;
+  if (quote.length > MAX_QUOTE || NEWLINE.test(quote)) return false;
   return source.split(NEWLINE).some((line) => {
     if (isWholeLine(quote, line)) return true;
     let at = line.indexOf(quote);
@@ -142,7 +162,7 @@ function isQuote(quote: string, source: string) {
 // Whether the text holds anything that would do as a quote.
 export function hasQuote(source: string) {
   return source.split(NEWLINE).some((line) => {
-    const whole = line.trim();
+    const whole = bare(line);
     if (whole.length <= MAX_QUOTE) return isWholeLine(whole, line);
     // A longer line needs two words close enough, if only by their near ends.
     let last;

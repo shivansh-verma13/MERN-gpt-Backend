@@ -456,6 +456,46 @@ test("a résumé of short lines, or without spaces, can be quoted", async () => 
   }
 });
 
+test("a whole line can be quoted without the marks around it", async () => {
+  for (const [source, quote] of [
+    ["• Cashier\nDriver", "Cashier"],
+    ["Cashier.", "Cashier"],
+    ["• Cashier.", "Cashier."],
+    ["• Cashier.", "• Cashier"],
+    [`Cashier ${".".repeat(200)}`, "Cashier"],
+    ["- [removed] Cashier.", "[removed] Cashier"],
+    ["नर्सें।", "नर्सें"],
+    ["👩‍⚕️ Nurse ✔️", "Nurse"],
+  ]) {
+    assert.equal(await takes(source, quote), true, quote);
+    assert.equal(hasQuote(source), true, source);
+  }
+  // Only marks may be left out, and only of text that is there.
+  for (const [source, quote] of [
+    ["• Head cashier", "cashier"],
+    ["• Cashier", "Cashier."],
+    // A contact that was taken out is not a mark to leave out.
+    ["[removed] Cashier", "Cashier"],
+    ["[removed] Cashier", "removed] Cashier"],
+    ["नर्सें", "नर्स"],
+  ])
+    assert.equal(await takes(source, quote), false, quote);
+});
+
+test("a quote that cuts a character in half is refused", async () => {
+  // The second half of the first emoji, and the first half of the last.
+  for (const quote of [
+    "\uDE00 Cashier",
+    "Cashier \uD83D",
+    "\uDE00 Head cashier",
+  ])
+    assert.equal(
+      await takes("😀 Cashier 😀\n😀 Head cashier", quote),
+      false,
+      quote,
+    );
+});
+
 test("hasQuote and the planner refuse the same texts", async () => {
   for (const [source, quote] of [
     ["[removed]", "[removed]"],
@@ -465,7 +505,6 @@ test("hasQuote and the planner refuse the same texts", async () => {
     ["- - -\n***", "- - -"],
     ["x".repeat(201), "x".repeat(200)],
     [`${"x".repeat(150)}${" ".repeat(200)}y${".".repeat(200)}`, "x y"],
-    [`Cashier ${".".repeat(200)}`, "Cashier"],
   ]) {
     assert.equal(await takes(source, quote), false, quote);
     assert.equal(hasQuote(source), false, source);

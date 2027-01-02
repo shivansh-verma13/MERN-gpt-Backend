@@ -9,11 +9,7 @@ import {
 import { RepoError } from "../code/types.js";
 import { demoReview } from "../interview.js";
 import type { Store } from "../types.js";
-import {
-  CODE_ROUND_REQUESTS,
-  PLAIN_ROUND_REQUESTS,
-  type createAllowance,
-} from "./allowance.js";
+import { limitOf, type createAllowance } from "./allowance.js";
 import { checkClaim } from "./claims.js";
 import { coachAnswer } from "./coach.js";
 import type { Recorder } from "./record.js";
@@ -160,10 +156,6 @@ function recordingReplyFor(error: unknown, aborted: boolean, now: number) {
   );
 }
 
-// The most requests a round may send.
-const limitOf = (row: CodeRound) =>
-  row.repo ? CODE_ROUND_REQUESTS : PLAIN_ROUND_REQUESTS;
-
 export function createAnswering({
   store,
   config,
@@ -221,8 +213,8 @@ export function createAnswering({
     };
 
   // A spoken answer takes one more from the same share as its round. It is not
-  // one of the round's 12. Returns a way to stop it counting against the
-  // question's recordings.
+  // one of the round's own requests. Returns a way to stop it counting against
+  // the question's recordings.
   async function countSpoken(row: CodeRound, signal: AbortSignal) {
     const n = row.answers.length + 1;
     const held = holding(row);

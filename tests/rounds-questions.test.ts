@@ -104,14 +104,33 @@ const three = [
 ];
 
 test("kindsFor picks three questions from what was given", () => {
-  assert.deepEqual(kindsFor(input()), ["role", "role", "role"]);
-  assert.deepEqual(kindsFor(input({ job })), ["role", "role", "role"]);
-  assert.deepEqual(kindsFor(input({ resume })), ["resume", "resume", "role"]);
-  assert.deepEqual(kindsFor(input({ repo })), ["code", "code", "role"]);
-  assert.deepEqual(kindsFor(input({ job, resume, repo })), [
+  assert.deepEqual(kindsFor(input(), true), ["role", "role", "role"]);
+  assert.deepEqual(kindsFor(input({ job }), true), ["role", "role", "role"]);
+  assert.deepEqual(kindsFor(input({ resume }), true), [
+    "resume",
+    "resume",
+    "role",
+  ]);
+  assert.deepEqual(kindsFor(input({ repo }), true), ["code", "code", "role"]);
+  assert.deepEqual(kindsFor(input({ job, resume, repo }), true), [
     "resume",
     "code",
     "connect",
+  ]);
+});
+
+test("without code questions a repo is only used to check the résumé", () => {
+  assert.deepEqual(kindsFor(input(), false), ["role", "role", "role"]);
+  assert.deepEqual(kindsFor(input({ job }), false), ["role", "role", "role"]);
+  assert.deepEqual(kindsFor(input({ resume }), false), [
+    "resume",
+    "resume",
+    "role",
+  ]);
+  assert.deepEqual(kindsFor(input({ job, resume, repo }), false), [
+    "resume",
+    "connect",
+    "role",
   ]);
 });
 
@@ -1411,4 +1430,40 @@ test("a line too long to read is not working code and opens nothing", async () =
     );
     assert.equal(own.result.claims[0].result, result);
   }
+});
+
+test("without code questions the connecting question is planned from the leads", async () => {
+  const leads = [{ behaviour: "A handover is saved.", paths: ["src/a.ts"] }];
+  const { model, requests } = scripted(
+    plan(
+      item("What did you decide on the desk?", "Ran the night triage desk"),
+      item(
+        "Where does the code record a handover?",
+        "Trained 12 new starters on handover.",
+      ),
+      three[1],
+    ),
+  );
+  const list = await planQuestions(
+    input({ resume, repo }),
+    [],
+    spending(model),
+    leads,
+  );
+  assert.deepEqual(
+    list.map(({ kind, code }) => [kind, code?.id ?? null]),
+    [
+      ["resume", null],
+      ["connect", "connect"],
+      ["role", null],
+    ],
+  );
+  const data = material(requests[0]);
+  assert.deepEqual(data.leads, leads);
+  for (const key of ["code", "otherCode", "alreadyAsked"])
+    assert.equal(key in data, false);
+  assert.match(
+    prompt(requests[0]),
+    /leads are notes[^\n]*may be wrong[^\n]*don't state[^\n]*as fact/i,
+  );
 });

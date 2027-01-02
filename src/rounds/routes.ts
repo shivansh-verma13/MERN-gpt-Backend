@@ -14,12 +14,7 @@ import {
 import { FormatInput, IntegrityInput } from "../interview.js";
 import type { Store } from "../types.js";
 import { liveAllowed } from "../visitor.js";
-import {
-  CODE_ROUND_REQUESTS,
-  createAllowance,
-  PLAIN_ROUND_REQUESTS,
-  WRITER_REQUESTS,
-} from "./allowance.js";
+import { createAllowance, roundLimit, WRITER_REQUESTS } from "./allowance.js";
 import {
   changed,
   createAnswering,
@@ -371,6 +366,14 @@ export function registerCodeRounds(
         const created = at();
         const day = created.slice(0, 10);
         const hasCode = live && named !== null;
+        const codeQuestions = config.codeQuestions === true;
+        if (hasCode && !codeQuestions && !input.resume)
+          throw fail(
+            422,
+            "Add your résumé too. Your code is used to check what it says.",
+            "resume_needed",
+          );
+        const limit = roundLimit(hasCode, codeQuestions);
         if (live) {
           const result = await allowance.startRound(ownerId, day, hasCode);
           if (result !== "ok") {
@@ -411,15 +414,12 @@ export function registerCodeRounds(
           ratings: [],
           requestsUsed: 0,
           spareLeft: 1,
+          requestLimit: limit,
           reserved: {
             day,
-            amount: !live
-              ? 0
-              : hasCode
-                ? CODE_ROUND_REQUESTS
-                : PLAIN_ROUND_REQUESTS,
+            amount: live ? limit : 0,
             sent: 0,
-            writerAmount: hasCode ? WRITER_REQUESTS : 0,
+            writerAmount: hasCode && codeQuestions ? WRITER_REQUESTS : 0,
             writerSent: 0,
           },
           integrity: [],

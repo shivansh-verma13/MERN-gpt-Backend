@@ -9,7 +9,7 @@ import {
 } from "../code/interviewer.js";
 import { RepoError, type Snapshot } from "../code/types.js";
 import type { Store } from "../types.js";
-import { createAllowance } from "./allowance.js";
+import { asksCode, createAllowance, limitOf } from "./allowance.js";
 import { patient } from "./models.js";
 import { planQuestions } from "./plan.js";
 import { createRepos, realClock, type Clock, type Timer } from "./repos.js";
@@ -173,15 +173,19 @@ export function createJobs(deps: JobDeps) {
       return false;
     };
 
+    // As the round was made, whatever the setting is now.
+    const asks = asksCode(row);
+    // Whether it has a writing stage.
+    const writes = row.repo !== null && asks;
     // Where to take the round up from what it already holds.
     const needed = () =>
-      kindsFor(row.input).filter((kind) => kind === "code").length;
-    const nextStage = (): Stage =>
-      !row.repo || (needed() && row.codeQuestions.length >= needed())
-        ? "planning"
-        : row.leads
-          ? "writing"
-          : "reading";
+      kindsFor(row.input, asks).filter((kind) => kind === "code").length;
+    const nextStage = (): Stage => {
+      if (!row.repo) return "planning";
+      if (!writes) return row.leads ? "planning" : "reading";
+      if (needed() && row.codeQuestions.length >= needed()) return "planning";
+      return row.leads ? "writing" : "reading";
+    };
     // Asked again after each reread, so that the loser of a race stops.
     const claimable = () =>
       again
@@ -201,7 +205,7 @@ export function createJobs(deps: JobDeps) {
     // The round as the interviewer works on it. Its snapshot comes when needed.
     const round: Round = startRound(null as unknown as Snapshot);
     round.ledger = structuredClone(row.ledger);
-    round.budget.limit = row.repo ? 12 : 5;
+    round.budget.limit = limitOf(row);
     round.budget.used = row.requestsUsed;
     round.spare.left = row.spareLeft;
     const steps = [...row.steps];
@@ -247,7 +251,8 @@ export function createJobs(deps: JobDeps) {
       const coming =
         next === "main" || (next === "writer" && models.backup) ? 1 : 0;
       const main = round.budget.limit - round.budget.used + coming;
-      const writer = next === "writer" || stage === "reading" ? 1 : 0;
+      const writer =
+        next === "writer" || (writes && stage === "reading") ? 1 : 0;
       // The reading can go on: the backup will do the writing.
       return setAside(
         allowance,
@@ -356,7 +361,7 @@ export function createJobs(deps: JobDeps) {
 
     // A round is never ready without a request for each of its answers.
     const room = (stages: number) => {
-      const answers = questions.length || kindsFor(row.input).length;
+      const answers = questions.length || kindsFor(row.input, asks).length;
       if (round.budget.limit - round.budget.used < stages + answers)
         throw new Stop("budget");
     };
@@ -376,10 +381,10 @@ export function createJobs(deps: JobDeps) {
     try {
       beat();
       // A retry sends nothing unless the stages ahead of it and the answers fit.
-      if (again)
-        room(
-          questions.length ? 0 : { reading: 3, writing: 2, planning: 1 }[first],
-        );
+      if (again) {
+        const stages = { reading: writes ? 3 : 2, writing: 2, planning: 1 };
+        room(questions.length ? 0 : stages[first]);
+      }
 
       if (!questions.length) {
         if (first !== "planning") {
@@ -392,11 +397,12 @@ export function createJobs(deps: JobDeps) {
         if (first === "reading")
           await step("reading", async () => {
             leads = await readRepo(round, reader, signal, onStep);
-            return { status: "writing" };
+            return { status: writes ? "writing" : "planning" };
           });
         // Checked before each send that a long stage could have left no room for.
-        if (first !== "planning") room(2);
-        if (first !== "planning")
+        const toWrite = writes && first !== "planning";
+        if (toWrite) room(2);
+        if (toWrite)
           await step("writing", async () => {
             codeQuestions = await writeQuestions(
               round,
@@ -412,12 +418,18 @@ export function createJobs(deps: JobDeps) {
         await step("planning", async () => {
           if (codeQuestions.length < needed())
             throw new Stop("too_few_questions");
-          questions = await planQuestions(row.input, codeQuestions, {
-            model: reader,
-            budget: round.budget,
-            spare: round.spare,
-            signal,
-          });
+          questions = await planQuestions(
+            row.input,
+            codeQuestions,
+            {
+              model: reader,
+              budget: round.budget,
+              spare: round.spare,
+              signal,
+            },
+            // Without code questions the reading's leads stand in for them.
+            asks ? undefined : (leads ?? []),
+          );
           return {};
         });
       }
@@ -622,8 +634,9 @@ export function settleStaleInBackground(
   const sweep = () => {
     const now = clock.now();
     const ended = now - endedAt >= ENDED_SWEEP_MS;
-    if (ended) endedAt = now;
     void settleStale(store, now, { ended })
+      // A sweep that failed may not have read them, so the next one does.
+      .then(() => void (ended && (endedAt = now)))
       .catch(() => log("settle_stale_failed", {}))
       // Only now, so that one sweep never overlaps the next.
       .finally(() => clock.after(SWEEP_MS, sweep));

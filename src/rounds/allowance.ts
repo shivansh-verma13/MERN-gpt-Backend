@@ -2,15 +2,39 @@ import type { Config } from "../app.js";
 import type { Store } from "../types.js";
 import type { CodeRound } from "./types.js";
 
-// What one round sets aside before it starts. Only a round with code has a
-// writer's request.
+// What one round sets aside before it starts: with code questions, with a repo
+// only used to check the résumé, and without a repo. Only a round with code
+// questions has a writer's request.
 export const CODE_ROUND_REQUESTS = 12;
+export const CHECKED_ROUND_REQUESTS = 10;
 export const PLAIN_ROUND_REQUESTS = 5;
 export const WRITER_REQUESTS = 1;
 
+export const roundLimit = (hasRepo: boolean, codeQuestions: boolean) =>
+  !hasRepo
+    ? PLAIN_ROUND_REQUESTS
+    : codeQuestions
+      ? CODE_ROUND_REQUESTS
+      : CHECKED_ROUND_REQUESTS;
+
+// A saved round keeps the size it was made with, whatever the setting is now.
+// One saved before that was kept has code questions if it has a repo.
+export const limitOf = ({
+  repo,
+  requestLimit,
+}: Pick<CodeRound, "repo" | "requestLimit">) =>
+  requestLimit ?? roundLimit(repo !== null, true);
+// False only for a round made to check a résumé against a repo.
+export const asksCode = (row: Pick<CodeRound, "repo" | "requestLimit">) =>
+  limitOf(row) !== CHECKED_ROUND_REQUESTS;
+
 export type Limits = Pick<
   Config,
-  "dailyLimit" | "globalDailyLimit" | "codeDailyLimit" | "writerDailyLimit"
+  | "dailyLimit"
+  | "globalDailyLimit"
+  | "codeDailyLimit"
+  | "writerDailyLimit"
+  | "codeQuestions"
 >;
 export type Reservation = "ok" | "account" | "site" | "writer";
 
@@ -28,9 +52,10 @@ export function createAllowance(store: Store, limits: Limits) {
   const {
     dailyLimit,
     globalDailyLimit = 18,
-    // One round of 12 and its 6 recordings.
+    // One round with code and its 6 recordings.
     codeDailyLimit = 18,
     writerDailyLimit = 16,
+    codeQuestions = false,
   } = limits;
 
   // The share everyone draws on comes last, so nothing can fail once it is taken.
@@ -38,8 +63,13 @@ export function createAllowance(store: Store, limits: Limits) {
     hasCode
       ? [
           ["account", codeRound(ownerId), 1, 1],
-          ["writer", WRITER, WRITER_REQUESTS, writerDailyLimit],
-          ["site", CODE, CODE_ROUND_REQUESTS, codeDailyLimit],
+          [
+            "writer",
+            WRITER,
+            codeQuestions ? WRITER_REQUESTS : 0,
+            writerDailyLimit,
+          ],
+          ["site", CODE, roundLimit(true, codeQuestions), codeDailyLimit],
         ]
       : [
           ["account", ownerId, PLAIN_ROUND_REQUESTS, dailyLimit],

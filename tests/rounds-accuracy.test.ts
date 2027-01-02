@@ -637,7 +637,7 @@ test("the prepared cases are sound", async () => {
     1,
   );
   assert.deepEqual(
-    people.map((person) => kindsFor(person).join()),
+    people.map((person) => kindsFor(person, true).join()),
     [
       "role,role,role",
       "role,role,role",

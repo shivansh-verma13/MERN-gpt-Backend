@@ -29,12 +29,15 @@ services:
         value: "10"
       - key: AI_PRACTICE_DAILY_LIMIT
         value: "18"
-      # One code round of 12 requests and its 6 recordings.
+      # One code round (10 requests, 12 with code questions) and 6 recordings.
       - key: AI_CODE_DAILY_LIMIT
         value: "18"
       - key: AI_WRITER_DAILY_LIMIT
         value: "16"
       - key: WRITER_BACKUP
+        value: "false"
+      # Whether rounds with a repo ask questions about its code. Off unless "true".
+      - key: CODE_QUESTIONS
         value: "false"
       - key: AI_TIMEOUT_MS
         value: "20000"

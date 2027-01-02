@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { Rejected, type CodeQuestion } from "../code/interviewer.js";
+import { Rejected, type CodeQuestion, type Lead } from "../code/interviewer.js";
 import type { ToolDefinition } from "../code/tools.js";
 import { ask, parse } from "./ask.js";
 import { removeContacts } from "./redact.js";
@@ -31,6 +31,8 @@ const BRIEFS = {
   connect:
     "one question that connects something the résumé says to the code described here: ask how the code does it, without suggesting that the résumé is wrong",
 };
+const LEADS_BRIEF =
+  "The leads are notes from a reading of the code and may be wrong, so ask about what they describe and don't state any of it as fact.";
 
 const SYSTEM = `You are an experienced interviewer, preparing to interview someone for a job. The job can be any kind of work. Write the questions you are asked for, in that order, and submit them with submit_plan.
 
@@ -107,8 +109,10 @@ export async function planQuestions(
   input: RoundInput,
   code: CodeQuestion[],
   spend: Spend,
+  // Given for a round with no code questions: what its reading of the repo found.
+  leads?: Lead[],
 ): Promise<RoundQuestion[]> {
-  const kinds = kindsFor(input);
+  const kinds = kindsFor(input, !leads);
   // Here, so that no caller can forget.
   const resume = removeContacts(input.resume);
   const { role, job } = input;
@@ -130,7 +134,8 @@ export async function planQuestions(
         : from === "resume"
           ? " Give the words of the résumé it is about in the quote field."
           : " No quote.";
-    return `${i + 1}. Write ${what}.${quote}`;
+    const notes = kind === "connect" && leads ? ` ${LEADS_BRIEF}` : "";
+    return `${i + 1}. Write ${what}.${quote}${notes}`;
   });
 
   const written = await ask({
@@ -143,7 +148,7 @@ export async function planQuestions(
       ...(resume.trim() && { resume }),
       ...(used.length && { alreadyAsked: used.map(({ text }) => text) }),
       // A connecting question is about the code, so it is shown all there is.
-      ...(connects && { code: code.map(notes) }),
+      ...(connects && (leads ? { leads } : { code: code.map(notes) })),
       ...(!connects &&
         code.length > needed && {
           otherCode: code.slice(needed).map(notes),

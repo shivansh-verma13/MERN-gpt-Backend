@@ -571,7 +571,7 @@ async function planOne(
     resume,
     repo: repo && `https://github.com/${repo}`,
   };
-  const code = kindsFor(input).includes("code")
+  const code = kindsFor(input, true).includes("code")
     ? preparedQuestions(codeCase(codeCases, repo))
     : [];
   const questions = await planQuestions(input, code, {

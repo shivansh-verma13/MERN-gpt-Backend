@@ -210,6 +210,7 @@ async function setup(t: TestContext, options: Setup = {}) {
     globalDailyLimit: 18,
     codeDailyLimit: 100,
     writerDailyLimit: 16,
+    codeQuestions: true,
     ...options.limits,
   });
   const time = fakeClock();
@@ -2138,4 +2139,27 @@ test("repo copies that can't be read do not fail the sweep", async (t) => {
   assert.equal((await s.get(dead)).reserved.amount, 0);
   assert.match(s.logs.join("\n"), /snapshot_sweep_failed/);
   assert.doesNotMatch(s.logs.join("\n"), /SECRET/);
+});
+
+test("a first sweep that fails does not make ended rounds wait an hour", async (t) => {
+  const s = await setup(t);
+  const id = await s.add();
+  await s.store.update("code_rounds", id, {}, { status: "stopped" });
+  const findFields = s.store.findFields.bind(s.store);
+  let down = true;
+  t.mock.method(
+    s.store,
+    "findFields",
+    async (...args: Parameters<typeof findFields>) => {
+      if (down) throw new Error("store down");
+      return findFields(...args);
+    },
+  );
+  const server = fakeClock();
+  settleStaleInBackground(s.store, server.clock);
+  await server.advance(0);
+  assert.equal(left(await s.get(id)), 12);
+  down = false;
+  await server.advance(120_000);
+  assert.equal(left(await s.get(id)), 0);
 });

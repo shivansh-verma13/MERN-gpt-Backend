@@ -15,6 +15,7 @@ const limits = {
   dailyLimit: 10,
   globalDailyLimit: 18,
   codeDailyLimit: 12,
+  codeQuestions: true,
   writerDailyLimit: 16,
 };
 
@@ -787,6 +788,7 @@ test("a new limit of 0 turns that share off", async () => {
   const allowance = createAllowance(await new JsonStore().init(), {
     ...limits,
     ...off,
+    codeQuestions: true,
   });
   assert.equal(await allowance.startRound("a", day, true), "writer");
   assert.equal(await allowance.startRound("a", day, false), "site");
@@ -798,6 +800,7 @@ test("daily limits default to 18, 18 and 16, and are read from the settings", ()
     codeDailyLimit: 18,
     writerDailyLimit: 16,
     writerBackup: false,
+    codeQuestions: false,
     githubToken: undefined,
   });
   // The live server has only the old name set.
@@ -819,6 +822,7 @@ test("daily limits default to 18, 18 and 16, and are read from the settings", ()
       codeDailyLimit: 24,
       writerDailyLimit: 500,
       writerBackup: true,
+      codeQuestions: false,
       githubToken: "test-token",
     },
   );
@@ -847,3 +851,9 @@ for (const [name, open] of stores)
       [{ id: "new", ownerId: "a" }],
     );
   });
+
+test("code questions are off unless the setting is exactly true", () => {
+  assert.equal(limitsFrom({ CODE_QUESTIONS: "true" }).codeQuestions, true);
+  for (const value of ["", "TRUE", " true", "1", "yes", "false"])
+    assert.equal(limitsFrom({ CODE_QUESTIONS: value }).codeQuestions, false);
+});

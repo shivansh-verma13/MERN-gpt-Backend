@@ -25,10 +25,11 @@ export function limitsFrom(env: NodeJS.ProcessEnv) {
       env.AI_PRACTICE_DAILY_LIMIT,
       share(env.AI_GLOBAL_DAILY_LIMIT, 18),
     ),
-    // One round of 12 and its 6 recordings.
+    // One round with code and its 6 recordings.
     codeDailyLimit: newShare(env.AI_CODE_DAILY_LIMIT, 18),
     writerDailyLimit: newShare(env.AI_WRITER_DAILY_LIMIT, 16),
     writerBackup: env.WRITER_BACKUP === "true",
+    codeQuestions: env.CODE_QUESTIONS === "true",
     githubToken: env.GITHUB_TOKEN?.trim() || undefined,
   };
 }

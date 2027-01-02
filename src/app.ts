@@ -29,6 +29,8 @@ export type Config = {
   codeDailyLimit?: number;
   writerDailyLimit?: number;
   writerBackup?: boolean;
+  // Whether rounds with a repo ask questions about its code.
+  codeQuestions?: boolean;
   githubToken?: string;
   timeout: number;
   interviewGenerate?: InterviewGenerate;

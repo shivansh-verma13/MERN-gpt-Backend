@@ -158,7 +158,7 @@ export function metered(
       });
     },
     // A request that was never sent, or met only busy replies, is not one of
-    // the round's 12.
+    // the round's own.
     perRequest(model: AgentModel): AgentModel {
       return async (request) => {
         answered = false;

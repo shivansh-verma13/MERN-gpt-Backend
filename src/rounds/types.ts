@@ -66,6 +66,9 @@ export type CodeRound = {
   ratings: { n: number; good: boolean; reason: string | null; day?: string }[];
   requestsUsed: number;
   spareLeft: number;
+  // The most requests the round may send. Rounds saved before this was kept
+  // don't have it.
+  requestLimit?: number;
   // What was set aside from the day's shares and how much of it was sent. The
   // writer's requests have a share of their own.
   reserved: {
@@ -94,10 +97,18 @@ export type RepoSnapshot = {
 };
 
 // The three questions of a round. A job description changes what is asked, not this.
-export function kindsFor({ resume, repo }: RoundInput): Kind[] {
-  if (resume.trim())
-    return repo.trim()
+// Without code questions, a repo is only used to check what the résumé says.
+export function kindsFor(
+  { resume, repo }: RoundInput,
+  codeQuestions: boolean,
+): Kind[] {
+  if (resume.trim()) {
+    if (!repo.trim()) return ["resume", "resume", "role"];
+    return codeQuestions
       ? ["resume", "code", "connect"]
-      : ["resume", "resume", "role"];
-  return repo.trim() ? ["code", "code", "role"] : ["role", "role", "role"];
+      : ["resume", "connect", "role"];
+  }
+  return repo.trim() && codeQuestions
+    ? ["code", "code", "role"]
+    : ["role", "role", "role"];
 }
